@@ -26,6 +26,12 @@ constexpr Address generator_vtable = 0x2E82B88;
 // which draws TrackPresentation11: roads, terrain, buildings, trees and barriers.
 // The cull job already registers each queued slot as pass 13+i (game+0x135BF30).
 constexpr Address world_caster_flag = 0x1F28 + 0x10;
+// The visibility filter (game+0x13541B0) drops objects with flag bit 8 (obj+0xB8) from every view
+// except passes 6..12, the sun cascades. Buildings, pillars and terrain cast through such
+// cascade-only proxy meshes, so the range is widened to 6..16 to include spot passes 13..16.
+constexpr Address proxy_site = 0x13541B0;
+constexpr unsigned char proxy_code[]{0x8D, 0x46, 0xFA, 0x83, 0xF8, 0x06, 0x76, 0x18};
+constexpr unsigned char proxy_patch_code[]{0x8D, 0x46, 0xFA, 0x83, 0xF8, 0x0A, 0x76, 0x18};
 
 const FH2ModApi* api;
 FH2Mod* mod;
@@ -35,6 +41,7 @@ std::atomic<bool> world_occlusion{true};
 std::atomic<bool> world_flags_written{false};
 std::atomic<bool> layout_error{false};
 std::atomic<bool> headlights_found{false};
+std::atomic<FH2Hook*> proxy_patch{nullptr};
 wchar_t ini_path[MAX_PATH];
 
 struct Records {
@@ -203,6 +210,13 @@ DWORD WINAPI install(LPVOID) {
         return 0;
     }
     api->log(mod, "Headlight shadow hooks are ready.");
+    if (const auto patch = api->patch_bytes(mod, "Spot shadows draw world shadow proxies",
+            reinterpret_cast<void*>(base + proxy_site), proxy_code, proxy_patch_code, sizeof(proxy_code))) {
+        proxy_patch = patch;
+        if (world_occlusion.load()) api->enable_hooks(mod, patch);
+    } else {
+        api->log(mod, "World shadow proxies were not added to headlight shadows: game bytes did not match.");
+    }
     return 0;
 }
 
@@ -219,6 +233,10 @@ void toggle(void*, const char*, int value) {
 
 void toggle_world(void*, const char*, int value) {
     world_occlusion = value != 0;
+    if (const auto patch = proxy_patch.load()) {
+        if (value) api->enable_hooks(mod, patch);
+        else api->disable_hooks(mod, patch);
+    }
     save(L"WorldOcclusion", value);
 }
 
@@ -243,7 +261,7 @@ FH2MOD_EXPORT int fh2mod_init(const FH2ModApi* platform) {
         platform->size < offsetof(FH2ModApi, hook_instruction) + sizeof(platform->hook_instruction) ||
         !platform->register_mod || !platform->log || !platform->add_setting ||
         !platform->wait_for_code || !platform->hook_instruction ||
-        !platform->enable_hooks || !platform->disable_hooks) return 0;
+        !platform->enable_hooks || !platform->disable_hooks || !platform->patch_bytes) return 0;
 
     api = platform;
     FH2ModInfo info{};
