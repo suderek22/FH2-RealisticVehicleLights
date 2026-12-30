@@ -5,6 +5,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <cwchar>
 
 namespace {
 
@@ -20,11 +21,20 @@ constexpr std::uint32_t max_records = 65536;
 constexpr Address first_queued_flag = 0x1F20;
 constexpr Address queue_stride = 0xD0;
 constexpr std::uint32_t queue_slots = 4;
+constexpr Address generator_vtable = 0x2E82B88;
+// Caster byte at slot+0xC8 becomes bit 2 of the slot's draw mask (game+0x11325B1),
+// which draws TrackPresentation11: roads, terrain, buildings, trees and barriers.
+// The cull job already registers each queued slot as pass 13+i (game+0x135BF30).
+constexpr Address world_caster_flag = 0x1F28 + 0x10;
 
 const FH2ModApi* api;
 FH2Mod* mod;
+Address game_base;
 std::atomic<bool> enabled{false};
+std::atomic<bool> world_occlusion{true};
+std::atomic<bool> world_flags_written{false};
 std::atomic<bool> layout_error{false};
+wchar_t ini_path[MAX_PATH];
 
 struct Records {
     Address begin;
@@ -96,11 +106,27 @@ void select_shadows(FH2Context* context, void*) {
     }
 }
 
+void set_world_casters(Address generator, bool on) {
+    for (std::uint32_t i = 0; i < queue_slots; ++i) {
+        *reinterpret_cast<std::uint8_t*>(generator + world_caster_flag + i * queue_stride) = on ? 1 : 0;
+    }
+}
+
 void draw_shadows(FH2Context* context, void*) {
-    if (!enabled.load() || layout_error.load()) return;
+    if (layout_error.load()) return;
+    const bool active = enabled.load();
+    const bool world = active && world_occlusion.load();
+    if (!active && !world_flags_written.load()) return;
     bool invalid = false;
     __try {
-        for (std::uint32_t i = 0; i < queue_slots; ++i) {
+        if (load<Address>(context->r14) != game_base + generator_vtable) {
+            invalid = true;
+        } else if (world || world_flags_written.load()) {
+            // Restores the stock cars-only mask once the feature is switched off.
+            set_world_casters(context->r14, world);
+            world_flags_written = world;
+        }
+        for (std::uint32_t i = 0; active && !invalid && i < queue_slots; ++i) {
             if (load<std::uint8_t>(context->r14 + first_queued_flag + i * queue_stride)) {
                 // This copy of the pass argument is local to the current draw.
                 *reinterpret_cast<std::uint8_t*>(context->rbp + 0x358) = 1;
@@ -124,6 +150,7 @@ bool matches(Address site, const unsigned char (&bytes)[N]) {
 
 DWORD WINAPI install(LPVOID) {
     const auto base = reinterpret_cast<Address>(api->wait_for_code(INFINITE));
+    game_base = base;
     if (!base || !matches(base + setup_site, setup_code) || !matches(base + draw_site, draw_code)) {
         api->log(mod, "Experimental shadow hooks were not installed: game bytes did not match.");
         return 0;
@@ -138,12 +165,38 @@ DWORD WINAPI install(LPVOID) {
         api->log(mod, "Experimental shadow hooks could not be installed as a pair.");
         return 0;
     }
-    api->log(mod, "Experimental car shadow hooks are ready; enable them in the Mods menu.");
+    api->log(mod, "Headlight shadow hooks are ready.");
     return 0;
+}
+
+void save(const wchar_t* key, int value) {
+    if (!ini_path[0]) return;
+    const wchar_t text[2]{value ? L'1' : L'0', 0};
+    WritePrivateProfileStringW(L"Shadows", key, text, ini_path);
 }
 
 void toggle(void*, const char*, int value) {
     enabled = value != 0;
+    save(L"Enabled", value);
+}
+
+void toggle_world(void*, const char*, int value) {
+    world_occlusion = value != 0;
+    save(L"WorldOcclusion", value);
+}
+
+void locate_ini() {
+    HMODULE self = nullptr;
+    if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+            reinterpret_cast<LPCWSTR>(&locate_ini), &self)) return;
+    const auto length = GetModuleFileNameW(self, ini_path, MAX_PATH);
+    if (!length || length >= MAX_PATH - 8) {
+        ini_path[0] = 0;
+        return;
+    }
+    auto* dot = wcsrchr(ini_path, L'.');
+    if (!dot) dot = ini_path + length;
+    wcscpy_s(dot, MAX_PATH - (dot - ini_path), L".ini");
 }
 
 } // namespace
@@ -161,19 +214,34 @@ FH2MOD_EXPORT int fh2mod_init(const FH2ModApi* platform) {
     info.name = "FH2 Realistic Vehicle Lights";
     info.version = RVL_VERSION;
     info.platform_version = "2.8.0";
-    info.description = "Experimental native spotlight shadows from car geometry.";
+    info.description = "Native headlight shadow maps from cars and world geometry.";
     info.offline_only = 1;
     mod = api->register_mod(&info);
     if (!mod) return 0;
 
+    locate_ini();
+    if (ini_path[0]) {
+        enabled = GetPrivateProfileIntW(L"Shadows", L"Enabled", 0, ini_path) != 0;
+        world_occlusion = GetPrivateProfileIntW(L"Shadows", L"WorldOcclusion", 1, ini_path) != 0;
+    }
+
     FH2Setting setting{};
     setting.size = sizeof(setting);
     setting.key = "CarShadows";
-    setting.label = "Experimental car shadows";
-    setting.description = "Session only. Draw native car shadows for shadow-enabled spotlights.";
+    setting.label = "Headlight shadows";
+    setting.description = "Give shadow-enabled headlights native shadow maps (nearest four lamps).";
+    setting.value = enabled.load() ? 1 : 0;
     setting.on_change = toggle;
-    if (!api->add_setting(mod, &setting)) {
-        api->log(mod, "Experimental shadows were disabled because the settings row could not be added.");
+    FH2Setting world{};
+    world.size = sizeof(world);
+    world.key = "WorldOcclusion";
+    world.label = "Headlight world occlusion";
+    world.description = "Buildings, terrain, trees and barriers also block headlights. Costs more GPU time.";
+    world.value = world_occlusion.load() ? 1 : 0;
+    world.on_change = toggle_world;
+    if (!api->add_setting(mod, &setting) || !api->add_setting(mod, &world)) {
+        api->log(mod, "Headlight shadows were disabled because the settings rows could not be added.");
+        enabled = false;
         return 0;
     }
     if (const auto thread = CreateThread(nullptr, 0, install, nullptr, 0, nullptr)) {
