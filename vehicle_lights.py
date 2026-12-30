@@ -169,11 +169,9 @@ def stage_car(source, destination, front, rear, shadows):
         edited, counts = patch_presets(lights, presets, front, rear, shadows)
         if not any(counts):
             raise ValueError(f"{source.name}: no eligible native spotlights")
-        with zipfile.ZipFile(destination, "x") as outgoing:
-            outgoing.comment = incoming.comment
-            for entry in incoming.infolist():
-                payload = edited if entry == names["lightpresets.bin"] else incoming.read(entry)
-                outgoing.writestr(entry, payload)
+    # Extra Options resolves media/cars/<car>.zip/<file> as mediaoverride/cars/<car>/<file>.
+    destination.mkdir()
+    (destination / names["lightpresets.bin"].filename).write_bytes(edited)
     return counts
 
 
@@ -224,7 +222,7 @@ def main():
             rear = stage_texture(args.rear, media / "rvl") if args.rear else None
             (media / "cars").mkdir()
             for car in args.cars:
-                counts = stage_car(car, media / "cars" / car.name, front, rear, args.shadows)
+                counts = stage_car(car, media / "cars" / car.stem, front, rear, args.shadows)
                 print(f"{car.name}: staged {counts[0]} front and {counts[1]} rear presets")
     except (OSError, ValueError, struct.error, zipfile.BadZipFile, NotImplementedError) as error:
         print(f"Error: {error}. Do not install an incomplete staging directory.", file=sys.stderr)

@@ -29,7 +29,7 @@ Free-roam car paint does not sample spot shadow maps, so a car is shadowed on th
    ```powershell
    python vehicle_lights.py stage --front '<front-swatchbin>' --rear '<rear-swatchbin>' out\trial '<effective-car.zip>'
    ```
-   Omit `--rear` to keep the factory rear beam. The tool does not write into the game or ship stock car assets; it generates a local replacement for each input ZIP. Merge the staged `mediaoverride` into a test installation's `Mount\mediaoverride`, backing up any matching overrides first. To revert, restore those backups or remove just the files added by this mod. Do not copy the files into stock `media`.
+   Omit `--rear` to keep the factory rear beam. The tool does not write into the game or ship stock car assets; for each input ZIP it writes only the patched `cars\<car>\LightPresets.bin`, the per-file layout Extra Options uses for files inside a ZIP. Merge the staged `mediaoverride` into a test installation's `Mount\mediaoverride`, backing up any matching overrides first. To revert, restore those backups or remove just the files added by this mod. Do not copy the files into stock `media`.
 4. For the separate offline shadow experiment, add `--shadows` when staging and build the DLL with x64 LLVM-MinGW and the [FH2 Mod Platform headers](https://github.com/Trinculo54/FH2-Mod-Platform):
    ```powershell
    cmake -S . -B build -G Ninja -DCMAKE_CXX_COMPILER=clang++ -DFH2_PLATFORM_INCLUDE_DIR='<platform-include>'
