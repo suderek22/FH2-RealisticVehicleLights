@@ -68,6 +68,13 @@ constexpr Address group_site = 0x135582B;
 constexpr unsigned char group_code[]{0x42, 0x88, 0x44, 0x31, 0x5C};
 constexpr std::uint64_t camera_pass = 18;
 constexpr float world_group_distance = 150.0f;
+// Just before that test (vtable +0x30 called with rcx = group, rdx = view, xmm2 = distance scale,
+// r9d = pass, [rsp+0x20] = sub): the main camera passes its LOD scale, every other pass 1.0, so a
+// group only casts headlight shadows within its own short shadow range. A smaller scale makes the
+// group treat the headlight as nearer, which keeps grouped props and trees further out.
+constexpr Address scale_site = 0x135581A;
+constexpr unsigned char scale_code[]{0x48, 0x8B, 0xCE, 0x41, 0xFF, 0x50, 0x30};
+constexpr float group_distance_scale = 0.25f;
 // Group kinds 2, 3 and 5 lose their sun shadows first at lower quality (game+0x135549D): the
 // small, prop-like groups that only cast in the props mode.
 constexpr bool prop_group(std::uint32_t kind) {
@@ -89,7 +96,7 @@ std::atomic<bool> enabled{false};
 std::atomic<bool> world_occlusion{true};
 std::atomic<FH2Hook*> terrain_patch{nullptr};
 std::atomic<float> halogen_scale{0.75f};
-std::atomic<bool> diagnostics{true};
+std::atomic<bool> diagnostics{false};
 std::atomic<bool> world_flags_written{false};
 std::atomic<bool> layout_error{false};
 std::atomic<bool> headlights_found{false};
@@ -99,6 +106,8 @@ std::atomic<bool> generator_checked{false};
 std::atomic<bool> prop_occlusion{false};
 std::atomic<FH2Hook*> group_hook{nullptr};
 std::atomic<FH2Hook*> prop_hook{nullptr};
+std::atomic<FH2Hook*> scale_hook{nullptr};
+std::atomic<FH2Hook*> diagnostic_hooks[3]{};
 float prop_distance = default_prop_distance;
 wchar_t ini_path[MAX_PATH];
 
@@ -388,19 +397,35 @@ bool spot_pass(std::uint64_t pass) {
 struct GroupKind {
     std::atomic<std::uint64_t> key;
     std::atomic<std::uint32_t> seen;
+    std::atomic<std::uint32_t> native;
     std::atomic<std::uint32_t> borrowed;
 };
 GroupKind group_kinds[16];
 
-void note_group(Address group, std::uint32_t kind, bool borrowed) {
+void note_group(Address group, std::uint32_t kind, bool native, bool borrowed) {
     const auto key = (load<Address>(group) - game_base) << 8 | kind;
     for (auto& entry : group_kinds) {
         auto current = entry.key.load();
         if (current == 0 && entry.key.compare_exchange_strong(current, key)) current = key;
         if (current != key) continue;
         ++entry.seen;
+        if (native) ++entry.native;
         if (borrowed) ++entry.borrowed;
         return;
+    }
+}
+
+bool casting_sub(std::uint64_t sub) {
+    return sub == 1 || sub == 6;
+}
+
+void widen_group_range(FH2Context* context, void*) {
+    const auto pass = static_cast<std::uint32_t>(context->r9);
+    if (!world_occlusion.load() || !spot_pass(pass) || !casting_sub(context->r15)) return;
+    __try {
+        if (prop_group(load<std::uint32_t>(context->rsi + 0x38)) && !prop_occlusion.load()) return;
+        context->xmm[2].f[0] = group_distance_scale;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
     }
 }
 
@@ -429,7 +454,8 @@ void borrow_camera_group(FH2Context* context, void*) {
         const auto kind = load<std::uint32_t>(group + 0x38);
         const bool prop = prop_group(kind);
         bool borrowed = false;
-        if (!(context->rax & 0xFF) && (!prop || prop_occlusion.load())) {
+        const bool native = (context->rax & 0xFF) != 0;
+        if (!native && (!prop || prop_occlusion.load())) {
             // The spot pass draws sub-lists 1 and 6; the camera may have filed the group elsewhere
             // (foliage), so its first drawn sub-list provides the LOD.
             std::uint8_t lod = 0;
@@ -445,7 +471,7 @@ void borrow_camera_group(FH2Context* context, void*) {
         if (diagnostics.load()) {
             if (context->rax & 0xFF) ++counts[pass].groups;
             if (borrowed) ++counts[pass].borrowed;
-            note_group(group, kind, borrowed);
+            note_group(group, kind, native, borrowed);
         }
     } __except (EXCEPTION_EXECUTE_HANDLER) {
     }
@@ -453,13 +479,13 @@ void borrow_camera_group(FH2Context* context, void*) {
 
 void log_group_kinds() {
     char line[768];
-    int length = std::snprintf(line, sizeof(line), "Shadow groups (vtable/kind: seen/borrowed):");
+    int length = std::snprintf(line, sizeof(line), "Shadow groups (vtable/kind: seen/native/borrowed):");
     for (const auto& entry : group_kinds) {
         const auto key = entry.key.load();
         if (!key || length <= 0 || length >= static_cast<int>(sizeof(line))) continue;
-        length += std::snprintf(line + length, sizeof(line) - length, " %llx/%u: %u/%u",
+        length += std::snprintf(line + length, sizeof(line) - length, " %llx/%u: %u/%u/%u",
             static_cast<unsigned long long>(key >> 8), static_cast<unsigned>(key & 0xFF), entry.seen.load(),
-            entry.borrowed.load());
+            entry.native.load(), entry.borrowed.load());
     }
     api->log(mod, line);
 }
@@ -479,14 +505,12 @@ void keep_near_props(FH2Context* context, void*) {
 }
 
 void hook_diagnostic(Address base, Address site, const unsigned char* code, std::size_t size, const char* name,
-    FH2InstructionFn fn) {
+    FH2InstructionFn fn, std::atomic<FH2Hook*>& slot) {
     if (std::memcmp(reinterpret_cast<const void*>(base + site), code, size) != 0) {
         api->log(mod, "A world shadow diagnostic was skipped: game bytes did not match.");
         return;
     }
-    if (const auto hook = api->hook_instruction(mod, name, reinterpret_cast<void*>(base + site), fn, nullptr)) {
-        api->enable_hooks(mod, hook);
-    }
+    slot = api->hook_instruction(mod, name, reinterpret_cast<void*>(base + site), fn, nullptr);
 }
 
 void toggle(FH2Hook* patch, bool on) {
@@ -500,7 +524,9 @@ void apply_world(bool on) {
     toggle(proxy_patch.load(), on);
     toggle(terrain_patch.load(), on);
     toggle(group_hook.load(), on);
+    toggle(scale_hook.load(), on);
     toggle(prop_hook.load(), on && prop_occlusion.load());
+    for (const auto& hook : diagnostic_hooks) toggle(hook.load(), on);
 }
 
 FH2Hook* hook_spot_filter(Address base, Address site, const unsigned char* code, std::size_t size,
@@ -570,15 +596,16 @@ DWORD WINAPI install(LPVOID) {
     prop_hook = hook_spot_filter(base, prop_site, prop_code, sizeof(prop_code),
         "Spot shadows draw nearby props", keep_near_props);
     if (!prop_hook.load()) api->log(mod, "Props will not block headlights: the prop filter could not be hooked.");
+    scale_hook = hook_spot_filter(base, scale_site, scale_code, sizeof(scale_code),
+        "Spot shadows keep instanced groups further out", widen_group_range);
+    if (!scale_hook.load()) api->log(mod, "Grouped props keep their short headlight shadow range.");
+    hook_diagnostic(base, track_draw_site, track_draw_code, sizeof(track_draw_code),
+        "Count world shadow draws", count_track_draw, diagnostic_hooks[0]);
+    hook_diagnostic(base, instance_list_site, instance_list_code, sizeof(instance_list_code),
+        "Count world shadow instance lists", count_instance_list, diagnostic_hooks[1]);
+    hook_diagnostic(base, instance_draw_site, instance_draw_code, sizeof(instance_draw_code),
+        "Count drawn world shadow instances", count_instance_draw, diagnostic_hooks[2]);
     apply_world(enabled.load() && world_occlusion.load());
-    if (diagnostics.load()) {
-        hook_diagnostic(base, track_draw_site, track_draw_code, sizeof(track_draw_code),
-            "Count world shadow draws", count_track_draw);
-        hook_diagnostic(base, instance_list_site, instance_list_code, sizeof(instance_list_code),
-            "Count world shadow instance lists", count_instance_list);
-        hook_diagnostic(base, instance_draw_site, instance_draw_code, sizeof(instance_draw_code),
-            "Count drawn world shadow instances", count_instance_draw);
-    }
     return 0;
 }
 
@@ -589,9 +616,17 @@ void save_mode(int mode) {
 }
 
 void set_mode(int mode) {
+    const bool was_world = enabled.load() && world_occlusion.load();
     enabled = mode != mode_off;
     world_occlusion = mode >= mode_world;
     prop_occlusion = mode == mode_props;
+    if (mode >= mode_world && !was_world) {
+        // A minute of counts each time a world mode is chosen, also from the MODS page.
+        std::memset(counts, 0, sizeof(counts));
+        next_report = 0;
+        reports = 0;
+        diagnostics = true;
+    }
     apply_world(mode >= mode_world);
 }
 
@@ -666,7 +701,6 @@ FH2MOD_EXPORT int fh2mod_init(const FH2ModApi* platform) {
         }
     }
     set_mode(mode);
-    diagnostics = mode >= mode_world;
 
     static const char* const modes[]{"Off", "Cars only", "Cars and world", "Cars, world and props"};
     FH2Setting setting{};
