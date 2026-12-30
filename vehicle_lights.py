@@ -21,7 +21,7 @@ def smooth(lo, hi, value):
 
 def cutoff(u):
     # Stock xenon_b projectors fade out around v = +0.22; the cutoff sits lower so beams don't glare.
-    return 0.14 + min(0.08, max(0.0, u - 0.02) * math.tan(math.radians(15)))
+    return 0.165 + min(0.08, max(0.0, u - 0.02) * math.tan(math.radians(15)))
 
 
 def low_beam(u, v):

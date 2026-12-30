@@ -57,8 +57,24 @@ constexpr unsigned char instance_draw_code[]{0x49, 0x8B, 0x86, 0xE0, 0x98, 0x01,
 constexpr Address instance_lists = 0x198E0;
 constexpr std::uint32_t first_pass = 6;
 constexpr std::uint32_t last_pass = 16;
+constexpr std::uint32_t first_spot_pass = 13;
+// After the frustum test (game+0x1354787), the visibility filter files objects with flag bit 15
+// (alpha-tested foliage such as trees) under sub-list 4 and bit-28 objects under sub-list 3,
+// while the sun cascades put both under sub-list 1. The spot shadow draw (game+0x13A4F80) only
+// walks sub-list 1, so for passes 13..16 the same LOD byte (al) is also written to sub-list 1
+// (record r14 + pass rdi * 8 + 1).
+constexpr Address foliage_site = 0x13547B3;
+constexpr unsigned char foliage_code[]{0x41, 0x88, 0x44, 0xFE, 0x04};
+constexpr Address detail_site = 0x1354845;
+constexpr unsigned char detail_code[]{0x41, 0x88, 0x44, 0xFE, 0x03};
+// Objects with flag bit 44 (props, signs, smashables) are distance-culled from the camera and
+// dropped from every other pass at game+0x1354379, where al = flags >> 44, r15 = object
+// (radius +0xC8, centre +0xCC) and [r10] = pass views (0xC0 each, eye at +0xA0, z negated).
+constexpr Address prop_site = 0x1354379;
+constexpr unsigned char prop_code[]{0xA8, 0x01, 0x74, 0x20, 0x83, 0xFE, 0x14};
+constexpr float default_prop_distance = 100.0f;
 
-enum Mode : int { mode_off, mode_cars, mode_world };
+enum Mode : int { mode_off, mode_cars, mode_world, mode_props };
 
 const FH2ModApi* api;
 FH2Mod* mod;
@@ -74,6 +90,10 @@ std::atomic<bool> headlights_found{false};
 std::atomic<FH2Hook*> proxy_patch{nullptr};
 std::atomic<FH2Hook*> cull_patches[queue_slots]{};
 std::atomic<bool> generator_checked{false};
+std::atomic<bool> prop_occlusion{false};
+std::atomic<FH2Hook*> foliage_hooks[2]{};
+std::atomic<FH2Hook*> prop_hook{nullptr};
+float prop_distance = default_prop_distance;
 wchar_t ini_path[MAX_PATH];
 
 struct Records {
@@ -130,6 +150,20 @@ constexpr Address shadow_type = 0x70;
 constexpr Address projector = 0x78;
 constexpr std::uint32_t shadow_map = 2;
 constexpr float min_headlight_range = 5.0f;
+std::unordered_map<Address, std::uint32_t> shadowed;
+
+void raise_shadow_type(Address preset, std::uint32_t* type) {
+    shadowed[preset] = *type;
+    *type = shadow_map;
+}
+
+void restore_shadow_type(Address preset, std::uint32_t* type) {
+    if (shadowed.empty()) return;
+    const auto raised = shadowed.find(preset);
+    if (raised == shadowed.end()) return;
+    if (*type == shadow_map) *type = raised->second;
+    shadowed.erase(raised);
+}
 
 bool headlight_projector(Address preset) {
     const auto size = load<std::uint64_t>(preset + projector + 0x10);
@@ -167,10 +201,12 @@ Eligibility active_shadow_spot(Address system, bool shadows) {
                 const bool headlamp = headlight_projector(preset);
                 if (headlight_range && headlamp) dim_halogen(preset);
                 if (!shadows) {
-                    // Only the halogen dimming runs while shadows are off.
+                    // A spot left at type 2 without a shadow map isn't lit at all, so presets
+                    // switched on earlier go back to their stock type.
+                    restore_shadow_type(preset, type);
                 } else if (*type != shadow_map && headlight_range && headlamp) {
                     // Every car using a headlight projector qualifies, so no car file needs tag 10.
-                    *type = shadow_map;
+                    raise_shadow_type(preset, type);
                     if (!headlights_found.exchange(true)) {
                         api->log(mod, "Headlight projectors found; their spots now request shadow maps.");
                     }
@@ -254,6 +290,8 @@ struct PassCounts {
     std::uint32_t terrain;
     std::uint32_t listed;
     std::uint32_t drawn;
+    std::uint32_t foliage;
+    std::uint32_t props;
 };
 PassCounts counts[last_pass + 1];
 ULONGLONG next_report;
@@ -276,11 +314,12 @@ void count_track_draw(FH2Context* context, void*) {
     if (now < next_report) return;
     next_report = now + 5000;
     char line[512];
-    int length = std::snprintf(line, sizeof(line), "World shadow draws per 5 s (pass: draws/terrain/listed/drawn):");
+    int length = std::snprintf(line, sizeof(line),
+        "World shadow draws per 5 s (pass: draws/terrain/listed/drawn/foliage/props):");
     for (auto p = first_pass; p <= last_pass && length > 0 && length < static_cast<int>(sizeof(line)); ++p) {
         const auto& c = counts[p];
-        length += std::snprintf(line + length, sizeof(line) - length, " %u:%u/%u/%u/%u", p, c.draws, c.terrain,
-            c.listed, c.drawn);
+        length += std::snprintf(line + length, sizeof(line) - length, " %u:%u/%u/%u/%u/%u/%u", p, c.draws,
+            c.terrain, c.listed, c.drawn, c.foliage, c.props);
     }
     api->log(mod, line);
     std::memset(counts, 0, sizeof(counts));
@@ -301,6 +340,30 @@ void count_instance_draw(FH2Context* context, void*) {
     if (!diagnostics.load()) return;
     const auto pass = list_pass(context);
     if (pass >= first_pass && pass <= last_pass) ++counts[pass].drawn;
+}
+
+bool spot_pass(std::uint64_t pass) {
+    return pass >= first_spot_pass && pass < first_spot_pass + queue_slots;
+}
+
+void file_foliage(FH2Context* context, void*) {
+    if (!world_occlusion.load() || !spot_pass(context->rdi)) return;
+    *reinterpret_cast<std::uint8_t*>(context->r14 + context->rdi * 8 + 1) = static_cast<std::uint8_t>(context->rax);
+    if (diagnostics.load()) ++counts[context->rdi].foliage;
+}
+
+void keep_near_props(FH2Context* context, void*) {
+    if (!(context->rax & 1) || !prop_occlusion.load() || !spot_pass(context->rsi)) return;
+    const auto view = load<Address>(context->r10) + context->rsi * 0xC0;
+    const auto object = context->r15;
+    const float dx = load<float>(view + 0xA0) - load<float>(object + 0xCC);
+    const float dy = load<float>(view + 0xA4) - load<float>(object + 0xD0);
+    const float dz = -load<float>(view + 0xA8) - load<float>(object + 0xD4);
+    const float reach = prop_distance + load<float>(object + 0xC8);
+    if (dx * dx + dy * dy + dz * dz > reach * reach) return;
+    // Clearing bit 44 here lets the object continue to the spot pass's other filters.
+    context->rax &= ~std::uint64_t{1};
+    if (diagnostics.load()) ++counts[context->rsi].props;
 }
 
 void hook_diagnostic(Address base, Address site, const unsigned char* code, std::size_t size, const char* name,
@@ -324,6 +387,14 @@ void apply_world(bool on) {
     for (const auto& patch : cull_patches) toggle(patch.load(), on);
     toggle(proxy_patch.load(), on);
     toggle(terrain_patch.load(), on);
+    for (const auto& hook : foliage_hooks) toggle(hook.load(), on);
+    toggle(prop_hook.load(), on && prop_occlusion.load());
+}
+
+FH2Hook* hook_spot_filter(Address base, Address site, const unsigned char* code, std::size_t size,
+    const char* name, FH2InstructionFn fn) {
+    if (std::memcmp(reinterpret_cast<const void*>(base + site), code, size) != 0) return nullptr;
+    return api->hook_instruction(mod, name, reinterpret_cast<void*>(base + site), fn, nullptr);
 }
 
 template <std::size_t N>
@@ -379,6 +450,16 @@ DWORD WINAPI install(LPVOID) {
     } else {
         api->log(mod, "Terrain was not added to headlight shadows: game bytes did not match.");
     }
+    foliage_hooks[0] = hook_spot_filter(base, foliage_site, foliage_code, sizeof(foliage_code),
+        "Spot shadows draw trees and foliage", file_foliage);
+    foliage_hooks[1] = hook_spot_filter(base, detail_site, detail_code, sizeof(detail_code),
+        "Spot shadows draw detail meshes", file_foliage);
+    if (!foliage_hooks[0].load() || !foliage_hooks[1].load()) {
+        api->log(mod, "Trees may not block headlights: the foliage filter could not be hooked.");
+    }
+    prop_hook = hook_spot_filter(base, prop_site, prop_code, sizeof(prop_code),
+        "Spot shadows draw nearby props", keep_near_props);
+    if (!prop_hook.load()) api->log(mod, "Props will not block headlights: the prop filter could not be hooked.");
     apply_world(enabled.load() && world_occlusion.load());
     if (diagnostics.load()) {
         hook_diagnostic(base, track_draw_site, track_draw_code, sizeof(track_draw_code),
@@ -399,12 +480,13 @@ void save_mode(int mode) {
 
 void set_mode(int mode) {
     enabled = mode != mode_off;
-    world_occlusion = mode == mode_world;
-    apply_world(mode == mode_world);
+    world_occlusion = mode >= mode_world;
+    prop_occlusion = mode == mode_props;
+    apply_world(mode >= mode_world);
 }
 
 void choose_mode(void*, const char*, int value) {
-    const int mode = value < mode_off || value > mode_world ? mode_cars : value;
+    const int mode = value < mode_off || value > mode_props ? mode_cars : value;
     set_mode(mode);
     save_mode(mode);
 }
@@ -455,7 +537,7 @@ FH2MOD_EXPORT int fh2mod_init(const FH2ModApi* platform) {
     int mode = mode_cars;
     if (ini_path[0]) {
         mode = static_cast<int>(GetPrivateProfileIntW(L"Shadows", L"Mode", -1, ini_path));
-        if (mode < mode_off || mode > mode_world) {
+        if (mode < mode_off || mode > mode_props) {
             // Older ini files had two switches instead of a mode.
             const bool cars = GetPrivateProfileIntW(L"Shadows", L"Enabled", 1, ini_path) != 0;
             const bool world = GetPrivateProfileIntW(L"Shadows", L"WorldOcclusion", 0, ini_path) != 0;
@@ -465,22 +547,30 @@ FH2MOD_EXPORT int fh2mod_init(const FH2ModApi* platform) {
         GetPrivateProfileStringW(L"Beams", L"HalogenIntensity", L"0.75", text, 16, ini_path);
         const float scale = static_cast<float>(_wtof(text));
         halogen_scale = scale >= 0.3f && scale <= 1.0f ? scale : 0.75f;
+        // Only in the ini: how far from each headlight props still cast shadows (Mode=3).
+        if (!GetPrivateProfileStringW(L"Shadows", L"PropShadowDistance", L"", text, 16, ini_path)) {
+            WritePrivateProfileStringW(L"Shadows", L"PropShadowDistance", L"100", ini_path);
+        } else {
+            const float distance = static_cast<float>(_wtof(text));
+            prop_distance = distance >= 10.0f && distance <= 1000.0f ? distance : default_prop_distance;
+        }
     }
     set_mode(mode);
-    diagnostics = mode == mode_world;
+    diagnostics = mode >= mode_world;
 
-    static const char* const modes[]{"Off", "Cars only", "Cars and world"};
+    static const char* const modes[]{"Off", "Cars only", "Cars and world", "Cars, world and props"};
     FH2Setting setting{};
     setting.size = sizeof(setting);
     setting.key = "ShadowMode";
     setting.label = "Headlight shadows";
-    setting.description = "Off; Cars only: cars and traffic block headlights; Cars and world: buildings, "
-                          "terrain, trees and barriers block them too (costs more GPU time).";
+    setting.description = "Off: beams without shadows; Cars only: cars and traffic block headlights; Cars and "
+                          "world: buildings, terrain, trees and barriers too; Cars, world and props: also "
+                          "signs, fences and smashables near the car (costs the most GPU time).";
     setting.value = mode;
     setting.on_change = choose_mode;
     setting.kind = FH2_SETTING_CHOICE;
     setting.choices = modes;
-    setting.choice_count = 3;
+    setting.choice_count = 4;
     FH2Setting halogen{};
     halogen.size = sizeof(halogen);
     halogen.key = "HalogenIntensity";
