@@ -110,6 +110,14 @@ constexpr bool prop_group(std::uint32_t kind) {
 constexpr Address prop_site = 0x1354379;
 constexpr unsigned char prop_code[]{0xA8, 0x01, 0x74, 0x20, 0x83, 0xFE, 0x14};
 constexpr float default_prop_distance = 100.0f;
+// Single objects with LOD meshes (lamp posts, signs, gantries) pick a LOD at game+0x135455F:
+// xmm4 = xmm7 (squared distance from the pass position) * xmm10 (LOD scale), then game+0x1139200
+// drops them past their last LOD distance (r15 + 0xF0..0xF6) or in a band they have no mesh for.
+// The camera passes use the renderer's LOD scale (rbx + 0x1B18); the headlight passes use 1.0, so
+// these objects lost their headlight shadows far closer than they are drawn.
+constexpr Address lod_site = 0x135455F;
+constexpr unsigned char lod_code[]{0xC4, 0xC1, 0x42, 0x59, 0xE2};
+constexpr Address camera_lod_scale = 0x1B18;
 
 enum Mode : int { mode_off, mode_cars, mode_world, mode_props };
 
@@ -132,6 +140,10 @@ std::atomic<FH2Hook*> group_hook{nullptr};
 std::atomic<FH2Hook*> prop_hook{nullptr};
 std::atomic<FH2Hook*> scale_hook{nullptr};
 std::atomic<FH2Hook*> range_hook{nullptr};
+std::atomic<FH2Hook*> lod_hook{nullptr};
+std::atomic<std::uint32_t> lod_tests;
+std::atomic<std::uint32_t> lod_rescued;
+std::atomic<float> lod_camera_scale{-1.0f};
 std::atomic<FH2Hook*> diagnostic_hooks[3]{};
 float prop_distance = default_prop_distance;
 float group_range = default_group_range;
@@ -554,6 +566,25 @@ void widen_group_range(FH2Context* context, void*) {
     context->xmm[7].f[0] *= shrink;
 }
 
+void scale_object_lod(FH2Context* context, void*) {
+    if (!spot_pass(context->rsi)) return;
+    float scale = 1.0f;
+    __try {
+        scale = load<float>(context->rbx + camera_lod_scale);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return;
+    }
+    if (!(scale > 0.0f && scale <= 1.0f)) scale = 1.0f;
+    scale /= group_range * group_range;
+    const float stock = context->xmm[7].f[0];
+    context->xmm[7].f[0] = stock * scale;
+    if (!diagnostics.load()) return;
+    lod_camera_scale = load<float>(context->rbx + camera_lod_scale);
+    ++lod_tests;
+    const float last = static_cast<float>(load<std::uint16_t>(context->r15 + 0xF6));
+    if (stock >= last * last && stock * scale < last * last) ++lod_rescued;
+}
+
 void log_group_range() {
     char line[320];
     int length = std::snprintf(line, sizeof(line),
@@ -561,6 +592,10 @@ void log_group_range() {
     for (int b = 0; b < bucket_count && length > 0 && length < static_cast<int>(sizeof(line)); ++b) {
         length += std::snprintf(line + length, sizeof(line) - length, " %u/%u", reached[b].load(), passed[b].load());
     }
+    api->log(mod, line);
+    std::snprintf(line, sizeof(line),
+        "Headlight object LODs (signs, lamp posts): %u tested, %u kept past their stock range, camera LOD scale %.3f.",
+        lod_tests.load(), lod_rescued.load(), lod_camera_scale.load());
     api->log(mod, line);
     for (int i = 0; i < band_dumps; ++i) {
         if (band_line_ready[i].exchange(false)) api->log(mod, band_lines[i]);
@@ -693,6 +728,7 @@ void apply_world(bool on) {
     toggle(group_hook.load(), on);
     toggle(scale_hook.load(), on);
     toggle(range_hook.load(), on);
+    toggle(lod_hook.load(), on);
     toggle(prop_hook.load(), on && prop_occlusion.load());
     for (const auto& hook : diagnostic_hooks) toggle(hook.load(), on);
 }
@@ -781,6 +817,9 @@ DWORD WINAPI install(LPVOID) {
         "Spot shadows find the headlight views", note_spot_view);
     range_hook = hook_spot_filter(base, range_site, range_code, sizeof(range_code),
         "Spot shadows widen the instanced group range", widen_group_range);
+    lod_hook = hook_spot_filter(base, lod_site, lod_code, sizeof(lod_code),
+        "Spot shadows pick object LODs like the camera", scale_object_lod);
+    if (!lod_hook.load()) api->log(mod, "Signs and lamp posts keep their short headlight shadow range.");
     if (!scale_hook.load() || !range_hook.load()) {
         api->log(mod, "Grouped props keep their short headlight shadow range.");
     }
@@ -817,6 +856,8 @@ void set_mode(int mode) {
         next_report = 0;
         reports = 0;
         for (int b = 0; b < bucket_count; ++b) reached[b] = passed[b] = 0;
+        lod_tests = 0;
+        lod_rescued = 0;
         diagnostics = true;
     }
     apply_world(mode >= mode_world);
