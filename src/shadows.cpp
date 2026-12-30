@@ -73,7 +73,7 @@ constexpr unsigned char type_code[]{
     7, 0, 0, 0, 9, 0, 0, 0, 7, 0, 0, 0, 9, 0, 0, 0, 7, 0, 0, 0, 9, 0, 0, 0, 7, 0, 0, 0, 9, 0, 0, 0};
 // GroupCullType=1 (default) gives the headlight passes the camera band for both classes: the same
 // LOD items the camera draws at each distance, so a group keeps a caster as far as it is drawn.
-// GroupCullType=4 is the 0.5 behaviour (sun near-cascade band, class 1 never casts).
+// GroupCullType=4 is the 0.5 culling (sun near-cascade band, class 1 never casts).
 constexpr int camera_cull_type = 1;
 constexpr int sun_cull_type = 4;
 int group_cull_type = camera_cull_type;
