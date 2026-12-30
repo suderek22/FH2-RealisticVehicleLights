@@ -7,13 +7,13 @@ import vehicle_lights as rvl
 
 class BeamTests(unittest.TestCase):
     def test_asymmetric_cutoff_in_stock_projector_space(self):
-        self.assertGreater(rvl.low_beam(-0.5, 0.15), 0.6)
-        self.assertLess(rvl.low_beam(-0.5, 0.24), 0.01)
-        self.assertGreater(rvl.low_beam(0.5, 0.24), 0.6)
-        self.assertLess(rvl.low_beam(0.5, 0.33), 0.01)
+        self.assertGreater(rvl.low_beam(-0.5, 0.09), 0.6)
+        self.assertLess(rvl.low_beam(-0.5, 0.18), 0.01)
+        self.assertGreater(rvl.low_beam(0.5, 0.18), 0.6)
+        self.assertLess(rvl.low_beam(0.5, 0.27), 0.01)
 
     def test_hotspot_below_cutoff_and_softer_foreground(self):
-        hot = rvl.low_beam(0.1, 0.1)
+        hot = rvl.low_beam(0.1, 0.04)
         self.assertGreater(hot, 0.95)
         self.assertLess(rvl.low_beam(0.0, -0.8), 0.6 * hot)
         self.assertLess(rvl.low_beam(-0.85, 0.0), 0.6 * hot)

@@ -4,8 +4,10 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <cwchar>
+#include <unordered_map>
 
 namespace {
 
@@ -32,12 +34,33 @@ constexpr Address world_caster_flag = 0x1F28 + 0x10;
 constexpr Address proxy_site = 0x13541B0;
 constexpr unsigned char proxy_code[]{0x8D, 0x46, 0xFA, 0x83, 0xF8, 0x06, 0x76, 0x18};
 constexpr unsigned char proxy_patch_code[]{0x8D, 0x46, 0xFA, 0x83, 0xF8, 0x0A, 0x76, 0x18};
+// TrackPresentation11's shadow draw (game+0x13A6A40) renders the terrain heightfield through
+// game+0x13A11B0 only for passes 10..12; widening it to 10..16 adds the spot passes 13..16.
+constexpr Address terrain_site = 0x13A6BCB;
+constexpr unsigned char terrain_code[]{0x41, 0x8D, 0x45, 0xF6, 0x83, 0xF8, 0x02};
+constexpr unsigned char terrain_patch_code[]{0x41, 0x8D, 0x45, 0xF6, 0x83, 0xF8, 0x06};
+// Diagnostics: the track draw entry after its sub-draws (pass in r13d, terrain switch at
+// [rsp+0xE0]) and the per-instance list walk of game+0x13A4F80 (list at r14, track at rbp).
+constexpr Address track_draw_site = 0x13A6BB8;
+constexpr unsigned char track_draw_code[]{0x80, 0xBC, 0x24, 0xE0, 0x00, 0x00, 0x00, 0x00};
+constexpr Address instance_list_site = 0x13A5034;
+constexpr unsigned char instance_list_code[]{0x49, 0x8B, 0x8E, 0xE8, 0x98, 0x01, 0x00};
+constexpr Address instance_draw_site = 0x13A50A8;
+constexpr unsigned char instance_draw_code[]{0x49, 0x8B, 0x86, 0xE0, 0x98, 0x01, 0x00};
+constexpr Address instance_lists = 0x198E0;
+constexpr std::uint32_t first_pass = 6;
+constexpr std::uint32_t last_pass = 16;
+
+enum Mode : int { mode_off, mode_cars, mode_world };
 
 const FH2ModApi* api;
 FH2Mod* mod;
 Address game_base;
 std::atomic<bool> enabled{false};
 std::atomic<bool> world_occlusion{true};
+std::atomic<FH2Hook*> terrain_patch{nullptr};
+std::atomic<float> halogen_scale{0.75f};
+std::atomic<bool> diagnostics{true};
 std::atomic<bool> world_flags_written{false};
 std::atomic<bool> layout_error{false};
 std::atomic<bool> headlights_found{false};
@@ -66,6 +89,30 @@ T load(Address at) {
 
 enum class Eligibility { empty, active, invalid };
 
+// Warm (halogen) headlamps are scaled down; bluish xenon and LED lamps keep their stock power.
+// Each preset remembers its stock power and the value written, so the scale is applied once and
+// a reloaded car (new values at a reused address) starts again from its own stock power.
+constexpr Address colour = 0x50;
+constexpr Address power = 0x64;
+constexpr float xenon_blue_ratio = 0.8f;
+
+struct Dimmed {
+    float stock;
+    float written;
+};
+std::unordered_map<Address, Dimmed> dimmed;
+
+void dim_halogen(Address preset) {
+    const float red = load<float>(preset + colour);
+    const float blue = load<float>(preset + colour + 8);
+    if (!(red > 0.0f) || blue >= red * xenon_blue_ratio) return;
+    auto* value = reinterpret_cast<float*>(preset + power);
+    auto [entry, added] = dimmed.try_emplace(preset, Dimmed{*value, *value});
+    if (!added && *value != entry->second.written) entry->second.stock = *value;
+    entry->second.written = entry->second.stock * halogen_scale.load();
+    if (*value != entry->second.written) *value = entry->second.written;
+}
+
 // Preset (0xC0): name at +0x10, then the parsed light block at +0x40: range at +0x60, shadow type
 // at +0x70 and the projected-texture std::string at +0x78 (game+0x10BACE0 copies it;
 // game+0x10F576F tests +0x70).
@@ -89,7 +136,7 @@ bool headlight_projector(Address preset) {
     return false;
 }
 
-Eligibility active_shadow_spot(Address system) {
+Eligibility active_shadow_spot(Address system, bool shadows) {
     __try {
         const auto beams = load<Records>(system);
         const auto presets = load<Records>(system + 0x38);
@@ -108,17 +155,21 @@ Eligibility active_shadow_spot(Address system) {
                 const auto preset = presets.begin + index * preset_stride;
                 auto* type = reinterpret_cast<std::uint32_t*>(preset + shadow_type);
                 const bool headlight_range = load<float>(preset + range) >= min_headlight_range;
-                if (*type != shadow_map && headlight_range && headlight_projector(preset)) {
+                const bool headlamp = headlight_projector(preset);
+                if (headlight_range && headlamp) dim_halogen(preset);
+                if (!shadows) {
+                    // Only the halogen dimming runs while shadows are off.
+                } else if (*type != shadow_map && headlight_range && headlamp) {
                     // Every car using a headlight projector qualifies, so no car file needs tag 10.
                     *type = shadow_map;
                     if (!headlights_found.exchange(true)) {
                         api->log(mod, "Headlight projectors found; their spots now request shadow maps.");
                     }
-                } else if (*type == shadow_map && !headlight_range && headlight_projector(preset)) {
+                } else if (*type == shadow_map && !headlight_range && headlamp) {
                     // BetterBlinkers clones a headlamp preset for its short indicator beams.
                     *type = 0;
                 }
-                if (*type == shadow_map) result = Eligibility::active;
+                if (shadows && *type == shadow_map) result = Eligibility::active;
             }
             if (item == last) return result;
             item = load<Address>(item + 8);
@@ -136,8 +187,9 @@ void report_layout_error() {
 }
 
 void select_shadows(FH2Context* context, void*) {
-    if (!enabled.load() || layout_error.load() || (context->rbx & 0xFF)) return;
-    switch (active_shadow_spot(context->rcx)) {
+    const bool shadows = enabled.load();
+    if (layout_error.load()) return;
+    switch (active_shadow_spot(context->rcx, shadows)) {
     case Eligibility::active:
         // BL controls both allocation and the subsequent queue call.
         context->rbx |= 1;
@@ -183,6 +235,79 @@ void draw_shadows(FH2Context* context, void*) {
     if (invalid) report_layout_error();
 }
 
+struct PassCounts {
+    std::uint32_t draws;
+    std::uint32_t terrain;
+    std::uint32_t listed;
+    std::uint32_t drawn;
+};
+PassCounts counts[last_pass + 1];
+ULONGLONG next_report;
+std::uint32_t reports;
+
+std::uint32_t list_pass(const FH2Context* context) {
+    const auto offset = context->r14 - context->rbp;
+    return offset % 0x18 ? 0 : static_cast<std::uint32_t>(offset / 0x18 / 7);
+}
+
+void count_track_draw(FH2Context* context, void*) {
+    if (!diagnostics.load()) return;
+    const auto pass = static_cast<std::uint32_t>(context->r13);
+    if (pass >= first_pass && pass <= last_pass) {
+        ++counts[pass].draws;
+        if (load<std::uint8_t>(context->rsp + 0xE0)) ++counts[pass].terrain;
+    }
+    const auto now = GetTickCount64();
+    if (!next_report) next_report = now + 5000;
+    if (now < next_report) return;
+    next_report = now + 5000;
+    char line[512];
+    int length = std::snprintf(line, sizeof(line), "World shadow draws per 5 s (pass: draws/terrain/listed/drawn):");
+    for (auto p = first_pass; p <= last_pass && length > 0 && length < static_cast<int>(sizeof(line)); ++p) {
+        const auto& c = counts[p];
+        length += std::snprintf(line + length, sizeof(line) - length, " %u:%u/%u/%u/%u", p, c.draws, c.terrain,
+            c.listed, c.drawn);
+    }
+    api->log(mod, line);
+    std::memset(counts, 0, sizeof(counts));
+    // Twelve reports (a minute) are enough to diagnose a scene without flooding the log.
+    if (++reports >= 12) diagnostics = false;
+}
+
+void count_instance_list(FH2Context* context, void*) {
+    if (!diagnostics.load()) return;
+    const auto pass = list_pass(context);
+    if (pass < first_pass || pass > last_pass) return;
+    const auto begin = load<Address>(context->r14 + instance_lists);
+    const auto end = load<Address>(context->r14 + instance_lists + 8);
+    if (end > begin) counts[pass].listed += static_cast<std::uint32_t>((end - begin) / 0x18);
+}
+
+void count_instance_draw(FH2Context* context, void*) {
+    if (!diagnostics.load()) return;
+    const auto pass = list_pass(context);
+    if (pass >= first_pass && pass <= last_pass) ++counts[pass].drawn;
+}
+
+void hook_diagnostic(Address base, Address site, const unsigned char* code, std::size_t size, const char* name,
+    FH2InstructionFn fn) {
+    if (std::memcmp(reinterpret_cast<const void*>(base + site), code, size) != 0) {
+        api->log(mod, "A world shadow diagnostic was skipped: game bytes did not match.");
+        return;
+    }
+    if (const auto hook = api->hook_instruction(mod, name, reinterpret_cast<void*>(base + site), fn, nullptr)) {
+        api->enable_hooks(mod, hook);
+    }
+}
+
+void apply_world(bool on) {
+    for (const auto patch : {proxy_patch.load(), terrain_patch.load()}) {
+        if (!patch) continue;
+        if (on) api->enable_hooks(mod, patch);
+        else api->disable_hooks(mod, patch);
+    }
+}
+
 template <std::size_t N>
 bool matches(Address site, const unsigned char (&bytes)[N]) {
     __try {
@@ -213,31 +338,51 @@ DWORD WINAPI install(LPVOID) {
     if (const auto patch = api->patch_bytes(mod, "Spot shadows draw world shadow proxies",
             reinterpret_cast<void*>(base + proxy_site), proxy_code, proxy_patch_code, sizeof(proxy_code))) {
         proxy_patch = patch;
-        if (world_occlusion.load()) api->enable_hooks(mod, patch);
     } else {
         api->log(mod, "World shadow proxies were not added to headlight shadows: game bytes did not match.");
+    }
+    if (const auto patch = api->patch_bytes(mod, "Spot shadows draw the terrain",
+            reinterpret_cast<void*>(base + terrain_site), terrain_code, terrain_patch_code, sizeof(terrain_code))) {
+        terrain_patch = patch;
+    } else {
+        api->log(mod, "Terrain was not added to headlight shadows: game bytes did not match.");
+    }
+    apply_world(enabled.load() && world_occlusion.load());
+    if (diagnostics.load()) {
+        hook_diagnostic(base, track_draw_site, track_draw_code, sizeof(track_draw_code),
+            "Count world shadow draws", count_track_draw);
+        hook_diagnostic(base, instance_list_site, instance_list_code, sizeof(instance_list_code),
+            "Count world shadow instance lists", count_instance_list);
+        hook_diagnostic(base, instance_draw_site, instance_draw_code, sizeof(instance_draw_code),
+            "Count drawn world shadow instances", count_instance_draw);
     }
     return 0;
 }
 
-void save(const wchar_t* key, int value) {
+void save_mode(int mode) {
     if (!ini_path[0]) return;
-    const wchar_t text[2]{value ? L'1' : L'0', 0};
-    WritePrivateProfileStringW(L"Shadows", key, text, ini_path);
+    const wchar_t text[2]{static_cast<wchar_t>(L'0' + mode), 0};
+    WritePrivateProfileStringW(L"Shadows", L"Mode", text, ini_path);
 }
 
-void toggle(void*, const char*, int value) {
-    enabled = value != 0;
-    save(L"Enabled", value);
+void set_mode(int mode) {
+    enabled = mode != mode_off;
+    world_occlusion = mode == mode_world;
+    apply_world(mode == mode_world);
 }
 
-void toggle_world(void*, const char*, int value) {
-    world_occlusion = value != 0;
-    if (const auto patch = proxy_patch.load()) {
-        if (value) api->enable_hooks(mod, patch);
-        else api->disable_hooks(mod, patch);
-    }
-    save(L"WorldOcclusion", value);
+void choose_mode(void*, const char*, int value) {
+    const int mode = value < mode_off || value > mode_world ? mode_cars : value;
+    set_mode(mode);
+    save_mode(mode);
+}
+
+void slide_halogen(void*, const char*, float value) {
+    halogen_scale = value;
+    if (!ini_path[0]) return;
+    wchar_t text[16];
+    swprintf(text, 16, L"%.2f", value);
+    WritePrivateProfileStringW(L"Beams", L"HalogenIntensity", text, ini_path);
 }
 
 void locate_ini() {
@@ -269,32 +414,54 @@ FH2MOD_EXPORT int fh2mod_init(const FH2ModApi* platform) {
     info.name = "FH2 Realistic Vehicle Lights";
     info.version = RVL_VERSION;
     info.platform_version = "2.8.0";
-    info.description = "Native headlight shadow maps from cars and world geometry.";
-    info.offline_only = 1;
+    info.description = "European low beams for every car, dimmer halogen lamps and native headlight shadows "
+                       "from cars and world geometry.";
     mod = api->register_mod(&info);
     if (!mod) return 0;
 
     locate_ini();
+    int mode = mode_cars;
     if (ini_path[0]) {
-        enabled = GetPrivateProfileIntW(L"Shadows", L"Enabled", 0, ini_path) != 0;
-        world_occlusion = GetPrivateProfileIntW(L"Shadows", L"WorldOcclusion", 1, ini_path) != 0;
+        mode = static_cast<int>(GetPrivateProfileIntW(L"Shadows", L"Mode", -1, ini_path));
+        if (mode < mode_off || mode > mode_world) {
+            // Older ini files had two switches instead of a mode.
+            const bool cars = GetPrivateProfileIntW(L"Shadows", L"Enabled", 1, ini_path) != 0;
+            const bool world = GetPrivateProfileIntW(L"Shadows", L"WorldOcclusion", 0, ini_path) != 0;
+            mode = !cars ? mode_off : world ? mode_world : mode_cars;
+        }
+        wchar_t text[16]{};
+        GetPrivateProfileStringW(L"Beams", L"HalogenIntensity", L"0.75", text, 16, ini_path);
+        const float scale = static_cast<float>(_wtof(text));
+        halogen_scale = scale >= 0.3f && scale <= 1.0f ? scale : 0.75f;
     }
+    set_mode(mode);
+    diagnostics = mode == mode_world;
 
+    static const char* const modes[]{"Off", "Cars only", "Cars and world"};
     FH2Setting setting{};
     setting.size = sizeof(setting);
-    setting.key = "CarShadows";
+    setting.key = "ShadowMode";
     setting.label = "Headlight shadows";
-    setting.description = "Every headlight with a headlight projector gets a native shadow map (nearest four lamps).";
-    setting.value = enabled.load() ? 1 : 0;
-    setting.on_change = toggle;
-    FH2Setting world{};
-    world.size = sizeof(world);
-    world.key = "WorldOcclusion";
-    world.label = "Headlight world occlusion";
-    world.description = "Buildings, terrain, trees and barriers also block headlights. Costs more GPU time.";
-    world.value = world_occlusion.load() ? 1 : 0;
-    world.on_change = toggle_world;
-    if (!api->add_setting(mod, &setting) || !api->add_setting(mod, &world)) {
+    setting.description = "Off; Cars only: cars and traffic block headlights; Cars and world: buildings, "
+                          "terrain, trees and barriers block them too (costs more GPU time).";
+    setting.value = mode;
+    setting.on_change = choose_mode;
+    setting.kind = FH2_SETTING_CHOICE;
+    setting.choices = modes;
+    setting.choice_count = 3;
+    FH2Setting halogen{};
+    halogen.size = sizeof(halogen);
+    halogen.key = "HalogenIntensity";
+    halogen.label = "Halogen headlight brightness";
+    halogen.description = "Brightness of warm (halogen) headlamps; xenon and LED lamps are left as they are.";
+    halogen.kind = FH2_SETTING_SLIDER;
+    halogen.min = 0.3f;
+    halogen.max = 1.0f;
+    halogen.step = 0.05f;
+    halogen.slider_value = halogen_scale.load();
+    halogen.display_scale = 100.0f;
+    halogen.on_slide = slide_halogen;
+    if (!api->add_setting(mod, &setting) || !api->add_setting(mod, &halogen)) {
         api->log(mod, "Headlight shadows were disabled because the settings rows could not be added.");
         enabled = false;
         return 0;

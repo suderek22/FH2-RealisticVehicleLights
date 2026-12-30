@@ -1,0 +1,32 @@
+#include <winver.h>
+
+VS_VERSION_INFO VERSIONINFO
+FILEVERSION @PROJECT_VERSION_MAJOR@,@PROJECT_VERSION_MINOR@,@PROJECT_VERSION_PATCH@,0
+PRODUCTVERSION @PROJECT_VERSION_MAJOR@,@PROJECT_VERSION_MINOR@,@PROJECT_VERSION_PATCH@,0
+FILEFLAGSMASK VS_FFI_FILEFLAGSMASK
+FILEFLAGS 0
+FILEOS VOS_NT_WINDOWS32
+FILETYPE VFT_DLL
+FILESUBTYPE VFT2_UNKNOWN
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "040904B0"
+        BEGIN
+            VALUE "CompanyName", "suderek"
+            VALUE "Author", "suderek"
+            VALUE "FileDescription", "FH2 Realistic Vehicle Lights: European low beams and headlight shadows"
+            VALUE "FileVersion", "@PROJECT_VERSION@"
+            VALUE "InternalName", "FH2RealisticVehicleLights"
+            VALUE "LegalCopyright", "suderek"
+            VALUE "OriginalFilename", "FH2RealisticVehicleLights.dll"
+            VALUE "ProductName", "FH2 Realistic Vehicle Lights"
+            VALUE "ProductVersion", "@PROJECT_VERSION@"
+            VALUE "Comments", "https://github.com/suderek22/FH2-RealisticVehicleLights"
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x409, 1200
+    END
+END
