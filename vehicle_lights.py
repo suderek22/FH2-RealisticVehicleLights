@@ -1,23 +1,17 @@
-"""Generate original beam masks and stage local FH2 car overrides."""
+"""Generate the low-beam mask and stage it over FH2's shared headlight projectors."""
 
 import argparse
 import math
-import re
 import struct
 import sys
-import zipfile
+import uuid
 import zlib
 from pathlib import Path
 
-HEADLIGHT = {13, 17}  # FH2 also uses type 17 for its normal headlamps.
-REAR = {0, 19, 32, 33, 34, 35, 36, 69}
-STOCK_PROJECTORS = {
-    b"/cars/_library/textures/headlight_projections/swatches/headlight_beam_projection_xenon_b_"
-    + name + b".swatchpre\0"
-    for name in (b"l_4202d3c1-b286-4003-8494-ec3aa9919883", b"r_2c315b0c-e147-4372-b697-3415c3110a18")
-}
+# 353 of the 354 stock cars point all four headlamp spots at these two textures.
+PROJECTOR_DIRECTORY = Path("Cars", "_library", "Textures", "headlight_projections", "swatches")
+PROJECTORS = ("4202d3c1-b286-4003-8494-ec3aa9919883", "2c315b0c-e147-4372-b697-3415c3110a18")
 SIZE = 512
-SLOPE = math.tan(math.radians(42))
 
 
 def smooth(lo, hi, value):
@@ -25,207 +19,134 @@ def smooth(lo, hi, value):
     return t * t * (3 - 2 * t)
 
 
-def cutoff(x):
-    return -0.015 + min(0.069, max(0.0, x - 0.015) * math.tan(math.radians(15)))
+def cutoff(u):
+    # Stock xenon_b projectors fade out around v = +0.22, so the stock aim and reach still apply.
+    return 0.20 + min(0.08, max(0.0, u - 0.02) * math.tan(math.radians(15)))
 
 
-def low_beam(x, y):
-    """Linear intensity on a unit-distance wall; x right, y up."""
-    relative = y - cutoff(x)
-    edge = 1 - smooth(-0.005, 0.008, relative)
-    core = math.exp(-((x - 0.045) / 0.29) ** 2 - ((relative + 0.043) / 0.090) ** 2)
-    fill = math.exp(-(x / 0.49) ** 2 - ((y + 0.14) / 0.21) ** 2)
-    sides = 1 - smooth(0.45, 0.79, abs(x))
-    foreground = smooth(-0.58, -0.13, y)
-    return (0.79 * core + 0.21 * fill) * edge * sides * foreground
+def low_beam(u, v):
+    """Linear intensity across the stock projector square; u right, v up, both -1..1."""
+    relative = v - cutoff(u)
+    edge = 1 - smooth(-0.014, 0.012, relative)
+    leak = 0.004 * math.exp(-(relative / 0.08) ** 2) * (1 - edge)
+    hot = math.exp(-((u - 0.10) / 0.34) ** 2 - ((relative + 0.11) / 0.16) ** 2)
+    fill = math.exp(-(u / 0.95) ** 2 - ((v + 0.05) / 0.80) ** 2)
+    beam = min(1.0, 0.45 * hot + 0.95 * fill) * edge
+    foreground = 0.50 + 0.50 * smooth(-0.95, -0.10, v)
+    disc = 1 - smooth(0.82, 1.0, math.hypot(u, v))
+    return (beam * foreground + leak) * disc
 
 
-def rear_beam(x, y):
-    """Wide, subdued ground spill; the stock brake controller supplies intensity."""
-    return (math.exp(-(x / 0.38) ** 2 - ((y + 0.25) / 0.21) ** 2)
-            * (1 - smooth(-0.18, 0.02, y))
-            * (1 - smooth(0.59, 0.84, abs(x))) * smooth(-0.78, -0.47, y))
+def render(pattern, size=SIZE, fringe=0.0):
+    """Linear RGB rows; fringe lifts the blue edge and drops the red one by that much in v."""
+    step = 2 / size
+    return [[tuple(pattern((col + 0.5) * step - 1, 1 - (row + 0.5) * step + offset)
+                   for offset in (fringe, 0.0, -fringe))
+             for col in range(size)] for row in range(size)]
 
 
-def mask_png(pattern):
+def halve(image):
+    return [[tuple(sum(image[2 * row + dy][2 * col + dx][c] for dy in (0, 1) for dx in (0, 1)) / 4
+                   for c in range(3))
+             for col in range(len(image) // 2)] for row in range(len(image) // 2)]
+
+
+def srgb(value):
+    value = min(1.0, max(0.0, value))
+    encoded = 12.92 * value if value <= 0.0031308 else 1.055 * value ** (1 / 2.4) - 0.055
+    return round(255 * encoded)
+
+
+def mask_png(image):
     def chunk(tag, data):
         return (struct.pack(">I", len(data)) + tag + data
                 + struct.pack(">I", zlib.crc32(tag + data)))
 
-    def srgb(value):
-        encoded = 12.92 * value if value <= 0.0031308 else 1.055 * value ** (1 / 2.4) - 0.055
-        return round(255 * encoded)
-
-    step = 2 * SLOPE / SIZE
     rows = bytearray()
-    for row in range(SIZE):
+    for line in image:
         rows.append(0)
-        y = SLOPE - (row + 0.5) * step
-        for col in range(SIZE):
-            x = (col + 0.5) * step - SLOPE
-            value = srgb(pattern(x, y))
-            rows.extend((value, value, value))
+        rows.extend(srgb(c) for pixel in line for c in pixel)
     return (b"\x89PNG\r\n\x1a\n"
-            + chunk(b"IHDR", struct.pack(">IIBBBBB", SIZE, SIZE, 8, 2, 0, 0, 0))
+            + chunk(b"IHDR", struct.pack(">IIBBBBB", len(image), len(image), 8, 2, 0, 0, 0))
             + chunk(b"sRGB", b"\0")
             + chunk(b"IDAT", zlib.compress(rows))
             + chunk(b"IEND", b""))
 
 
-def lamp_references(data):
-    magic, version, model_count = struct.unpack_from("<III", data)
-    if (magic, version) != (0xDEADBEEF, 1) or model_count > len(data) // 6:
-        raise ValueError("unsupported Lights.bin header")
-    offset = 12
-    for _ in range(model_count):
-        offset += 6 + struct.unpack_from("<I", data, offset)[0]
-    count, = struct.unpack_from("<I", data, offset)
-    offset += 4
-    end = offset + 76 * count
-    lod_count, = struct.unpack_from("<I", data, end)
-    if end + 4 + lod_count * 72 != len(data):
-        raise ValueError("invalid Lights.bin records or LOD data")
-    references = {}
-    for at in range(offset, end, 76):
-        index, controller = struct.unpack_from("<IH", data, at)
-        references.setdefault(index, set()).add(controller)
-    return references
+# Header of the stock 512x512 BC7 sRGB projectors (10 mips); only the GUID at 0x30 differs.
+HEADER = bytes.fromhex(
+    "62757247010001005300000053680500424358540200010028000000530000000068050000680500"
+    "4843585430020800000000000000000000000000000000000002000201000002000201000a0a002e0112b0")
+MIP_BYTES = (262144, 65536, 16384, 4096, 1024, 1024, 1024, 1024, 1024, 1024)
 
 
-def patch_presets(lights, presets, front_cookie, rear_cookie=None, shadows=False):
-    references = lamp_references(lights)
-    magic, length, version, count = struct.unpack_from("<4sIII", presets)
-    if (magic, length, version) != (b"LDFB", len(presets), 1) or count > (length - 16) // 8:
-        raise ValueError("unsupported LightPresets.bin header")
-    if any(index >= count for index in references):
-        raise ValueError("Lights.bin references a missing preset")
+def block_index(x, y, blocks):
+    """Xbox One tiling of the stock projectors, in 16-byte BC7 blocks."""
+    def bit(value, k):
+        return value >> k & 1
 
-    output = bytearray(presets[:16])
-    start = 16
-    changed = [0, 0]
-    for index in range(count):
-        size, fields = struct.unpack_from("<II", presets, start)
-        end = start + size
-        if size < 8 or size % 4 or end > len(presets) or fields > (size - 8) // 2:
-            raise ValueError("invalid light preset size")
-        offset = start + 8
-        tags = {}
-        for _ in range(fields):
-            tag, length = struct.unpack_from("<BB", presets, offset)
-            offset += 2
-            if offset + length > end or tag in tags:
-                raise ValueError("invalid or duplicate light preset field")
-            tags[tag] = presets[offset:offset + length]
-            offset += length
-        if end - offset > 3 or any(presets[offset:end]):
-            raise ValueError("invalid light preset padding")
-
-        controllers = references.get(index, set())
-        front = bool(controllers) and controllers <= HEADLIGHT
-        rear = bool(controllers) and controllers <= REAR
-        cookie = front_cookie if front else rear_cookie if rear else None
-        if cookie is None or 12 in tags or tags.get(1) != struct.pack("<I", 1):
-            output.extend(presets[start:end])
-        elif not (tags.get(11, b"\0") in (b"", b"\0", cookie)
-                  or front and tags.get(11) in STOCK_PROJECTORS):
-            # Keep custom car packs' pre-existing projectors.
-            output.extend(presets[start:end])
-        else:
-            already_projected = tags.get(11) == cookie
-            tags[5] = struct.pack("<f", 10.0)
-            tags[6] = struct.pack("<f", 84.0)
-            tags[7] = struct.pack("<I", 5)
-            tags[11] = cookie
-            if front and shadows:
-                tags[10] = struct.pack("<I", 2)
-            if rear and not already_projected and len(tags.get(4, b"")) == 4:
-                intensity, = struct.unpack("<f", tags[4])
-                if not math.isfinite(intensity) or intensity < 0:
-                    raise ValueError("invalid rear spotlight intensity")
-                tags[4] = struct.pack("<f", intensity * 0.65)
-            body = b"".join(bytes((tag, len(value))) + value for tag, value in tags.items())
-            body += bytes(-len(body) % 4)
-            output.extend(struct.pack("<II", len(body) + 8, len(tags)) + body)
-            changed[0 if front else 1] += 1
-        start = end
-    if start != len(presets):
-        raise ValueError("unexpected data at end of LightPresets.bin")
-    struct.pack_into("<I", output, 4, len(output))
-    return bytes(output), changed
+    if blocks >= 64:
+        # 2D macro tiles with pipe/bank XOR swizzle (mips 0-1).
+        bits = [bit(x, 0), bit(y, 0), bit(x, 1), bit(y, 1),
+                bit(x, 3) ^ bit(x, 4) ^ bit(y, 3), bit(x, 4) ^ bit(y, 4), bit(x, 5) ^ bit(y, 5),
+                bit(x, 6) ^ bit(y, 4) ^ bit(y, 5), bit(y, 3), bit(x, 2), bit(y, 2)]
+        bits += [bit(x, 6), bit(y, 5), bit(y, 6)] if blocks == 128 else [bit(y, 5)]
+        return sum(value << k for k, value in enumerate(bits))
+    # 1D thin 8x8 micro tiles in row-major order; small mips pad to one tile.
+    micro = (bit(x, 0) | bit(y, 0) << 1 | bit(x, 1) << 2 | bit(y, 1) << 3
+             | bit(x, 2) << 4 | bit(y, 2) << 5)
+    return micro + 64 * ((x >> 3) + max(1, blocks // 8) * (y >> 3))
 
 
-def stage_car(source, destination, front, rear, shadows):
-    with zipfile.ZipFile(source) as incoming:
-        names = {}
-        for entry in incoming.infolist():
-            name = entry.filename.lower()
-            if name in names:
-                raise ValueError(f"{source.name}: duplicate archive entry {entry.filename}")
-            names[name] = entry
-        if not {"lights.bin", "lightpresets.bin"} <= names.keys():
-            raise ValueError(f"{source.name}: missing root Lights.bin or LightPresets.bin")
-        lights = incoming.read(names["lights.bin"])
-        presets = incoming.read(names["lightpresets.bin"])
-        edited, counts = patch_presets(lights, presets, front, rear, shadows)
-        if not any(counts):
-            raise ValueError(f"{source.name}: no eligible native spotlights")
-    # Extra Options resolves media/cars/<car>.zip/<file> as mediaoverride/cars/<car>/<file>.
-    destination.mkdir()
-    (destination / names["lightpresets.bin"].filename).write_bytes(edited)
-    return counts
+def swatchbin(image, guid):
+    """Encode a linear 512x512 RGB image as a stock-layout BC7 sRGB projector."""
+    import etcpak  # Only the build command needs the encoder.
 
-
-def stage_texture(texture, media):
-    name = texture.name
-    if not re.fullmatch(r"[a-z0-9_-]{1,200}\.swatchbin", name, re.IGNORECASE | re.ASCII):
-        raise ValueError(f"unsupported projection filename: {name}")
-    data = texture.read_bytes()
-    if (len(data) < 0x53 or data[:8] != b"burG\x01\x00\x01\x00"
-            or data[0x10:0x16] != b"BCXT\x02\x00"
-            or struct.unpack_from("<I", data, 0x0C)[0] != len(data)
-            or struct.unpack_from("<HH", data, 0x40) != (SIZE, SIZE)
-            or data[0x4C:0x4F] != bytes((10, 10, 0))
-            or (data[0x4F] >> 5 | (data[0x50] & 7) << 3) != 9 or data[0x51] != 0x12):
-        raise ValueError(f"{name}: expected a 512x512 BC7 sRGB swatchbin with all mips from FH2Tex")
-    name = name.lower()
-    (media / name).write_bytes(data)
-    return f"/rvl/{Path(name).stem}.swatchpre\0".encode("ascii")
+    data = bytearray()
+    for level, size in enumerate(MIP_BYTES):
+        width = SIZE >> level
+        texels = max(4, width)
+        rgba = bytearray()
+        for row in range(texels):
+            for col in range(texels):
+                pixel = image[row % width][col % width]
+                rgba.extend((*(srgb(c) for c in pixel), 255))
+        linear = etcpak.compress_bc7(bytes(rgba), texels, texels)
+        blocks = texels // 4
+        tiled = bytearray(size)
+        for y in range(blocks):
+            for x in range(blocks):
+                at = block_index(x, y, blocks) * 16
+                tiled[at:at + 16] = linear[(y * blocks + x) * 16:(y * blocks + x + 1) * 16]
+        data += tiled
+        if width > 1:
+            image = halve(image)
+    header = bytearray(HEADER)
+    header[0x30:0x40] = uuid.UUID(guid).bytes_le
+    return bytes(header + data)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
-    masks = commands.add_parser("masks", help="generate sRGB PNG inputs for FH2Tex")
-    masks.add_argument("directory", type=Path)
-    stage = commands.add_parser("stage", help="build an experimental mediaoverride in a new directory")
-    stage.add_argument("directory", type=Path)
-    stage.add_argument("--front", type=Path, required=True, help="front mask converted by FH2Tex")
-    stage.add_argument("--rear", type=Path, help="optional rear mask converted by FH2Tex")
-    stage.add_argument("--shadows", action="store_true", help="mark front spots for the experimental DLL")
-    stage.add_argument("cars", nargs="+", type=Path)
+    preview = commands.add_parser("preview", help="write the low-beam mask as an sRGB PNG")
+    preview.add_argument("png", type=Path)
+    build = commands.add_parser("build", help="write the two projectors into a new mediaoverride")
+    build.add_argument("directory", type=Path, help="new directory; merge its mediaoverride into Mount")
     args = parser.parse_args()
+    image = render(low_beam, fringe=0.002)
     try:
-        if args.command == "masks":
-            args.directory.mkdir(parents=True)
-            (args.directory / "low-beam.png").write_bytes(mask_png(low_beam))
-            (args.directory / "rear-spill.png").write_bytes(mask_png(rear_beam))
+        if args.command == "preview":
+            args.png.write_bytes(mask_png(image))
         else:
-            names = [car.name.lower() for car in args.cars]
-            if len(set(names)) != len(names) or any(car.suffix.lower() != ".zip" for car in args.cars):
-                raise ValueError("provide unique car ZIP filenames")
-            if args.rear and args.rear.name.lower() == args.front.name.lower():
-                raise ValueError("front and rear projection filenames must differ")
-            media = args.directory / "mediaoverride"
-            args.directory.mkdir(parents=True)
-            (media / "rvl").mkdir(parents=True)
-            front = stage_texture(args.front, media / "rvl")
-            rear = stage_texture(args.rear, media / "rvl") if args.rear else None
-            (media / "cars").mkdir()
-            for car in args.cars:
-                counts = stage_car(car, media / "cars" / car.stem, front, rear, args.shadows)
-                print(f"{car.name}: staged {counts[0]} front and {counts[1]} rear presets")
-    except (OSError, ValueError, struct.error, zipfile.BadZipFile, NotImplementedError) as error:
-        print(f"Error: {error}. Do not install an incomplete staging directory.", file=sys.stderr)
+            target = args.directory / "mediaoverride" / PROJECTOR_DIRECTORY
+            target.mkdir(parents=True)
+            for side, guid in zip("lr", PROJECTORS):
+                name = f"headlight_beam_projection_xenon_b_{side}_{guid}.swatchbin"
+                (target / name).write_bytes(swatchbin(image, guid))
+                print(target / name)
+    except (OSError, ImportError) as error:
+        print(f"Error: {error}. Do not install an incomplete directory.", file=sys.stderr)
         return 1
     return 0
 

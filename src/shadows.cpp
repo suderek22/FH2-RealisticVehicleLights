@@ -34,6 +34,7 @@ std::atomic<bool> enabled{false};
 std::atomic<bool> world_occlusion{true};
 std::atomic<bool> world_flags_written{false};
 std::atomic<bool> layout_error{false};
+std::atomic<bool> headlights_found{false};
 wchar_t ini_path[MAX_PATH];
 
 struct Records {
@@ -58,6 +59,29 @@ T load(Address at) {
 
 enum class Eligibility { empty, active, invalid };
 
+// Preset (0xC0): name at +0x10, then the parsed light block at +0x40: range at +0x60, shadow type
+// at +0x70 and the projected-texture std::string at +0x78 (game+0x10BACE0 copies it;
+// game+0x10F576F tests +0x70).
+constexpr Address range = 0x60;
+constexpr Address shadow_type = 0x70;
+constexpr Address projector = 0x78;
+constexpr std::uint32_t shadow_map = 2;
+constexpr float min_headlight_range = 5.0f;
+
+bool headlight_projector(Address preset) {
+    const auto size = load<std::uint64_t>(preset + projector + 0x10);
+    const auto capacity = load<std::uint64_t>(preset + projector + 0x18);
+    if (size < 9 || size > 260 || capacity < size) return false;
+    const auto text = capacity < 16 ? preset + projector : load<Address>(preset + projector);
+    constexpr char needle[] = "headlight";
+    for (std::uint64_t at = 0; at + 9 <= size; ++at) {
+        std::uint64_t i = 0;
+        while (i < 9 && (load<char>(text + at + i) | 0x20) == needle[i]) ++i;
+        if (i == 9) return true;
+    }
+    return false;
+}
+
 Eligibility active_shadow_spot(Address system) {
     __try {
         const auto beams = load<Records>(system);
@@ -69,14 +93,27 @@ Eligibility active_shadow_spot(Address system) {
         const auto last = load<Address>(item);
         const auto preset_count = (presets.end - presets.begin) / preset_stride;
         const auto count = (beams.end - beams.begin) / beam_stride;
+        auto result = Eligibility::empty;
         for (Address i = 0; i < count; ++i) {
             if (!beams.contains(item, beam_stride)) return Eligibility::invalid;
             const auto index = load<std::uint32_t>(item + 0x30);
-            if (index < preset_count && load<float>(item + 0x10) > 0.0f &&
-                load<std::uint32_t>(presets.begin + index * preset_stride + 0x70) == 2) {
-                return Eligibility::active;
+            if (index < preset_count && load<float>(item + 0x10) > 0.0f) {
+                const auto preset = presets.begin + index * preset_stride;
+                auto* type = reinterpret_cast<std::uint32_t*>(preset + shadow_type);
+                const bool headlight_range = load<float>(preset + range) >= min_headlight_range;
+                if (*type != shadow_map && headlight_range && headlight_projector(preset)) {
+                    // Every car using a headlight projector qualifies, so no car file needs tag 10.
+                    *type = shadow_map;
+                    if (!headlights_found.exchange(true)) {
+                        api->log(mod, "Headlight projectors found; their spots now request shadow maps.");
+                    }
+                } else if (*type == shadow_map && !headlight_range && headlight_projector(preset)) {
+                    // BetterBlinkers clones a headlamp preset for its short indicator beams.
+                    *type = 0;
+                }
+                if (*type == shadow_map) result = Eligibility::active;
             }
-            if (item == last) return Eligibility::empty;
+            if (item == last) return result;
             item = load<Address>(item + 8);
         }
     } __except (EXCEPTION_EXECUTE_HANDLER) {
@@ -229,7 +266,7 @@ FH2MOD_EXPORT int fh2mod_init(const FH2ModApi* platform) {
     setting.size = sizeof(setting);
     setting.key = "CarShadows";
     setting.label = "Headlight shadows";
-    setting.description = "Give shadow-enabled headlights native shadow maps (nearest four lamps).";
+    setting.description = "Every headlight with a headlight projector gets a native shadow map (nearest four lamps).";
     setting.value = enabled.load() ? 1 : 0;
     setting.on_change = toggle;
     FH2Setting world{};
