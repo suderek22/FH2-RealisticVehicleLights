@@ -59,22 +59,28 @@ constexpr Address instance_lists = 0x198E0;
 constexpr std::uint32_t first_pass = 6;
 constexpr std::uint32_t last_pass = 16;
 constexpr std::uint32_t first_spot_pass = 13;
-// Instanced groups (trees, rocks, intact props) are culled per pass and sub-list by their own
-// virtual test (vtable +0x30), whose LOD byte is stored here at group + 0x5C + pass * 7 + sub
-// (rsi = group, r13 = pass, r15 = sub, al = result, [rdi+0xA0] = cull context). That test rejects
-// the spot passes, so a group the main camera (pass 18) drew is borrowed when its bounds (vtable
-// +8: min, max) are near the headlight eye (view + 0xA0, views at context + 0x560, 0xC0 each).
+// Instanced groups (trees, rocks, lamp posts, signs, intact props) are culled per pass and sub-list
+// by their own virtual test (vtable +0x30, game+0x1875220). The pass picks a cull type from the
+// table at game+0x2F59DE0 (two object classes per pass); the headlight passes 13..16 use type 7,
+// for which the assets have no distance band, so the instance list (obj+0xD8+(pass*7+sub)*4,
+// filled by the cull and drawn by game+0x1870CD0) always stayed empty. The table is also read when
+// an object loads (game+0x18664A7) to give each pass with a band its own list, so it is patched at
+// startup: class 0 uses type 4 for passes 13..16, the sun near-cascade band that trees and props
+// already cast sun shadows with. Class 1 stays at 9 (never casts), as for the sun cascades.
+constexpr Address type_table = 0x2F59DE0;
+constexpr Address type_site = type_table + first_spot_pass * 8;
+constexpr unsigned char type_code[]{7, 0, 0, 0, 9, 0, 0, 0, 7, 0, 0, 0, 9, 0, 0, 0, 7, 0, 0, 0, 9, 0, 0, 0, 7, 0, 0, 0};
+constexpr unsigned char type_patch_code[]{
+    4, 0, 0, 0, 9, 0, 0, 0, 4, 0, 0, 0, 9, 0, 0, 0, 4, 0, 0, 0, 9, 0, 0, 0, 4, 0, 0, 0};
+// The test's LOD byte is stored at group + 0x5C + pass * 7 + sub (rsi = group, r13 = pass,
+// al = result, [rdi+0xA0] = cull context, views at context + 0x560, 0xC0 each, eye at +0xA0).
 constexpr Address group_site = 0x135582B;
 constexpr unsigned char group_code[]{0x42, 0x88, 0x44, 0x31, 0x5C};
-constexpr std::uint64_t camera_pass = 18;
-constexpr float world_group_distance = 150.0f;
-// Just before that test (vtable +0x30 called with rcx = group, rdx = view, xmm2 = distance scale,
-// r9d = pass (r12), [rsp+0x20] = sub (r15)): the main camera passes its LOD scale, every other pass 1.0, so a
-// group only casts headlight shadows within its own short shadow range. A smaller scale makes the
-// group treat the headlight as nearer, which keeps grouped props and trees further out.
+// Just before that test (rcx = group, rdx = view, xmm2 = distance scale, r9d = pass): the band
+// limits are compared with distance / scale, so a scale above 1 keeps groups casting further out.
 constexpr Address scale_site = 0x135581A;
 constexpr unsigned char scale_code[]{0x48, 0x8B, 0xCE, 0x41, 0xFF, 0x50, 0x30};
-constexpr float group_distance_scale = 0.25f;
+constexpr float default_group_range = 1.0f;
 // Group kinds 2, 3 and 5 lose their sun shadows first at lower quality (game+0x135549D): the
 // small, prop-like groups that only cast in the props mode.
 constexpr bool prop_group(std::uint32_t kind) {
@@ -109,6 +115,8 @@ std::atomic<FH2Hook*> prop_hook{nullptr};
 std::atomic<FH2Hook*> scale_hook{nullptr};
 std::atomic<FH2Hook*> diagnostic_hooks[3]{};
 float prop_distance = default_prop_distance;
+float group_range = default_group_range;
+FH2Hook* type_patch;
 wchar_t ini_path[MAX_PATH];
 
 struct Records {
@@ -335,7 +343,7 @@ struct PassCounts {
     std::uint32_t listed;
     std::uint32_t drawn;
     std::uint32_t groups;
-    std::uint32_t borrowed;
+    std::uint32_t dropped;
     std::uint32_t props;
 };
 PassCounts counts[last_pass + 1];
@@ -361,11 +369,11 @@ void count_track_draw(FH2Context* context, void*) {
     next_report = now + 5000;
     char line[640];
     int length = std::snprintf(line, sizeof(line),
-        "World shadow draws per 5 s (pass: draws/terrain/listed/drawn/groups/borrowed/props):");
+        "World shadow draws per 5 s (pass: draws/terrain/listed/drawn/groups/dropped/props):");
     for (auto p = first_pass; p <= last_pass && length > 0 && length < static_cast<int>(sizeof(line)); ++p) {
         const auto& c = counts[p];
         length += std::snprintf(line + length, sizeof(line) - length, " %u:%u/%u/%u/%u/%u/%u/%u", p, c.draws,
-            c.terrain, c.listed, c.drawn, c.groups, c.borrowed, c.props);
+            c.terrain, c.listed, c.drawn, c.groups, c.dropped, c.props);
     }
     api->log(mod, line);
     std::memset(counts, 0, sizeof(counts));
@@ -398,11 +406,25 @@ struct GroupKind {
     std::atomic<std::uint64_t> key;
     std::atomic<std::uint32_t> seen;
     std::atomic<std::uint32_t> native;
-    std::atomic<std::uint32_t> borrowed;
+    std::atomic<std::uint32_t> dropped;
+    std::atomic<std::uint32_t> reach;
 };
 GroupKind group_kinds[16];
 
-void note_group(Address group, std::uint32_t kind, bool native, bool borrowed) {
+// Metres the group's spot-pass distance band reaches (record +0x18 holds the squared limit).
+std::uint32_t band_reach(Address group, std::uint32_t kind) {
+    const auto object = load<Address>(group + (kind == 1 ? 0x128 : 0x100));
+    if (!object) return 0;
+    const auto set = object + 0x18;
+    const auto type = load<std::int32_t>(game_base + type_table + load<std::int32_t>(object + 0x10) * 4 +
+        first_spot_pass * 8);
+    if (type < 0 || type >= 9) return 0;
+    const auto band = load<std::int32_t>(set + ((type + 6) * 3 + 1) * 4);
+    if (band < 0) return 0;
+    return static_cast<std::uint32_t>(std::sqrt(load<float>(load<Address>(set + 0x30) + band * 32 + 0x18)));
+}
+
+void note_group(Address group, std::uint32_t kind, bool native, bool dropped) {
     const auto key = (load<Address>(group) - game_base) << 8 | kind;
     for (auto& entry : group_kinds) {
         auto current = entry.key.load();
@@ -410,25 +432,18 @@ void note_group(Address group, std::uint32_t kind, bool native, bool borrowed) {
         if (current != key) continue;
         ++entry.seen;
         if (native) ++entry.native;
-        if (borrowed) ++entry.borrowed;
+        if (dropped) ++entry.dropped;
+        if (native) {
+            const auto reach = band_reach(group, kind);
+            if (reach > entry.reach.load()) entry.reach = reach;
+        }
         return;
     }
 }
 
-bool casting_sub(std::uint64_t sub) {
-    return sub == 1 || sub == 6;
-}
-
-void widen_group_range(FH2Context* context, void*) {
-    const auto pass = static_cast<std::uint32_t>(context->r9);
-    if (!world_occlusion.load() || !spot_pass(pass)) return;
-    __try {
-        // The sub argument (r15d copied there at game+0x13557CD); r15 is only valid until the call.
-        if (!casting_sub(load<std::uint32_t>(context->rsp + 0x20))) return;
-        if (prop_group(load<std::uint32_t>(context->rsi + 0x38)) && !prop_occlusion.load()) return;
-        context->xmm[2].f[0] = group_distance_scale;
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-    }
+void scale_group_range(FH2Context* context, void*) {
+    if (!world_occlusion.load() || !spot_pass(static_cast<std::uint32_t>(context->r9))) return;
+    context->xmm[2].f[0] *= group_range;
 }
 
 bool group_in_reach(Address group, Address view, float reach) {
@@ -448,32 +463,25 @@ bool group_in_reach(Address group, Address view, float reach) {
     return distance <= limit * limit;
 }
 
-void borrow_camera_group(FH2Context* context, void*) {
+void gate_group(FH2Context* context, void*) {
     const auto pass = context->r13;
-    if (!world_occlusion.load() || !spot_pass(pass) || context->r15 != 1) return;
+    if (!spot_pass(pass)) return;
     const auto group = context->rsi;
     __try {
         const auto kind = load<std::uint32_t>(group + 0x38);
-        const bool prop = prop_group(kind);
-        bool borrowed = false;
         const bool native = (context->rax & 0xFF) != 0;
-        if (!native && (!prop || prop_occlusion.load())) {
-            // The spot pass draws sub-lists 1 and 6; the camera may have filed the group elsewhere
-            // (foliage), so its first drawn sub-list provides the LOD.
-            std::uint8_t lod = 0;
-            for (std::uint64_t sub = 0; sub < 7 && !lod; ++sub) {
-                lod = load<std::uint8_t>(group + 0x5C + camera_pass * 7 + sub);
-            }
+        bool dropped = false;
+        if (native && prop_group(kind)) {
             const auto view = load<Address>(context->rdi + 0xA0) + 0x560 + pass * 0xC0;
-            if (lod && group_in_reach(group, view, prop ? prop_distance : world_group_distance)) {
-                context->rax = (context->rax & ~std::uint64_t{0xFF}) | lod;
-                borrowed = true;
+            if (!prop_occlusion.load() || !group_in_reach(group, view, prop_distance)) {
+                context->rax &= ~std::uint64_t{0xFF};
+                dropped = true;
             }
         }
         if (diagnostics.load()) {
             if (context->rax & 0xFF) ++counts[pass].groups;
-            if (borrowed) ++counts[pass].borrowed;
-            note_group(group, kind, native, borrowed);
+            if (dropped) ++counts[pass].dropped;
+            note_group(group, kind, native, dropped);
         }
     } __except (EXCEPTION_EXECUTE_HANDLER) {
     }
@@ -481,13 +489,13 @@ void borrow_camera_group(FH2Context* context, void*) {
 
 void log_group_kinds() {
     char line[768];
-    int length = std::snprintf(line, sizeof(line), "Shadow groups (vtable/kind: seen/native/borrowed):");
+    int length = std::snprintf(line, sizeof(line), "Shadow groups (vtable/kind: seen/native/dropped/reach m):");
     for (const auto& entry : group_kinds) {
         const auto key = entry.key.load();
         if (!key || length <= 0 || length >= static_cast<int>(sizeof(line))) continue;
-        length += std::snprintf(line + length, sizeof(line) - length, " %llx/%u: %u/%u/%u",
+        length += std::snprintf(line + length, sizeof(line) - length, " %llx/%u: %u/%u/%u/%u",
             static_cast<unsigned long long>(key >> 8), static_cast<unsigned>(key & 0xFF), entry.seen.load(),
-            entry.native.load(), entry.borrowed.load());
+            entry.native.load(), entry.dropped.load(), entry.reach.load());
     }
     api->log(mod, line);
 }
@@ -590,8 +598,14 @@ DWORD WINAPI install(LPVOID) {
     } else {
         api->log(mod, "Terrain was not added to headlight shadows: game bytes did not match.");
     }
+    // Applied at startup in every mode: lists are only made for objects that load while it is set,
+    // and the headlight passes are only culled in the world modes.
+    type_patch = api->patch_bytes(mod, "Spot shadows cull instanced groups with the sun shadow band",
+        reinterpret_cast<void*>(base + type_site), type_code, type_patch_code, sizeof(type_code));
+    if (type_patch) api->enable_hooks(mod, type_patch);
+    else api->log(mod, "Trees will not block headlights: the group cull table did not match.");
     group_hook = hook_spot_filter(base, group_site, group_code, sizeof(group_code),
-        "Spot shadows draw instanced trees and props", borrow_camera_group);
+        "Spot shadows keep grouped props to the props mode", gate_group);
     if (!group_hook.load()) {
         api->log(mod, "Trees may not block headlights: the instanced group test could not be hooked.");
     }
@@ -599,7 +613,7 @@ DWORD WINAPI install(LPVOID) {
         "Spot shadows draw nearby props", keep_near_props);
     if (!prop_hook.load()) api->log(mod, "Props will not block headlights: the prop filter could not be hooked.");
     scale_hook = hook_spot_filter(base, scale_site, scale_code, sizeof(scale_code),
-        "Spot shadows keep instanced groups further out", widen_group_range);
+        "Spot shadows scale the instanced group range", scale_group_range);
     if (!scale_hook.load()) api->log(mod, "Grouped props keep their short headlight shadow range.");
     hook_diagnostic(base, track_draw_site, track_draw_code, sizeof(track_draw_code),
         "Count world shadow draws", count_track_draw, diagnostic_hooks[0]);
@@ -700,6 +714,13 @@ FH2MOD_EXPORT int fh2mod_init(const FH2ModApi* platform) {
         } else {
             const float distance = static_cast<float>(_wtof(text));
             prop_distance = distance >= 10.0f && distance <= 1000.0f ? distance : default_prop_distance;
+        }
+        // Only in the ini: multiplies how far instanced trees and props cast headlight shadows.
+        if (!GetPrivateProfileStringW(L"Shadows", L"GroupShadowRange", L"", text, 16, ini_path)) {
+            WritePrivateProfileStringW(L"Shadows", L"GroupShadowRange", L"1.0", ini_path);
+        } else {
+            const float range = static_cast<float>(_wtof(text));
+            group_range = range >= 0.5f && range <= 4.0f ? range : default_group_range;
         }
     }
     set_mode(mode);
