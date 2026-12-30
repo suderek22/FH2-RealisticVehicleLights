@@ -69,7 +69,7 @@ constexpr unsigned char group_code[]{0x42, 0x88, 0x44, 0x31, 0x5C};
 constexpr std::uint64_t camera_pass = 18;
 constexpr float world_group_distance = 150.0f;
 // Just before that test (vtable +0x30 called with rcx = group, rdx = view, xmm2 = distance scale,
-// r9d = pass, [rsp+0x20] = sub): the main camera passes its LOD scale, every other pass 1.0, so a
+// r9d = pass (r12), [rsp+0x20] = sub (r15)): the main camera passes its LOD scale, every other pass 1.0, so a
 // group only casts headlight shadows within its own short shadow range. A smaller scale makes the
 // group treat the headlight as nearer, which keeps grouped props and trees further out.
 constexpr Address scale_site = 0x135581A;
@@ -421,8 +421,10 @@ bool casting_sub(std::uint64_t sub) {
 
 void widen_group_range(FH2Context* context, void*) {
     const auto pass = static_cast<std::uint32_t>(context->r9);
-    if (!world_occlusion.load() || !spot_pass(pass) || !casting_sub(context->r15)) return;
+    if (!world_occlusion.load() || !spot_pass(pass)) return;
     __try {
+        // The sub argument (r15d copied there at game+0x13557CD); r15 is only valid until the call.
+        if (!casting_sub(load<std::uint32_t>(context->rsp + 0x20))) return;
         if (prop_group(load<std::uint32_t>(context->rsi + 0x38)) && !prop_occlusion.load()) return;
         context->xmm[2].f[0] = group_distance_scale;
     } __except (EXCEPTION_EXECUTE_HANDLER) {
