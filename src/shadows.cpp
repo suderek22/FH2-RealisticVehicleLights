@@ -2,6 +2,7 @@
 #include <fh2mod.h>
 
 #include <atomic>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -58,15 +59,20 @@ constexpr Address instance_lists = 0x198E0;
 constexpr std::uint32_t first_pass = 6;
 constexpr std::uint32_t last_pass = 16;
 constexpr std::uint32_t first_spot_pass = 13;
-// After the frustum test (game+0x1354787), the visibility filter files objects with flag bit 15
-// (alpha-tested foliage such as trees) under sub-list 4 and bit-28 objects under sub-list 3,
-// while the sun cascades put both under sub-list 1. The spot shadow draw (game+0x13A4F80) only
-// walks sub-list 1, so for passes 13..16 the same LOD byte (al) is also written to sub-list 1
-// (record r14 + pass rdi * 8 + 1).
-constexpr Address foliage_site = 0x13547B3;
-constexpr unsigned char foliage_code[]{0x41, 0x88, 0x44, 0xFE, 0x04};
-constexpr Address detail_site = 0x1354845;
-constexpr unsigned char detail_code[]{0x41, 0x88, 0x44, 0xFE, 0x03};
+// Instanced groups (trees, rocks, intact props) are culled per pass and sub-list by their own
+// virtual test (vtable +0x30), whose LOD byte is stored here at group + 0x5C + pass * 7 + sub
+// (rsi = group, r13 = pass, r15 = sub, al = result, [rdi+0xA0] = cull context). That test rejects
+// the spot passes, so a group the main camera (pass 18) drew is borrowed when its bounds (vtable
+// +8: min, max) are near the headlight eye (view + 0xA0, views at context + 0x560, 0xC0 each).
+constexpr Address group_site = 0x135582B;
+constexpr unsigned char group_code[]{0x42, 0x88, 0x44, 0x31, 0x5C};
+constexpr std::uint64_t camera_pass = 18;
+constexpr float world_group_distance = 150.0f;
+// Group kinds 2, 3 and 5 lose their sun shadows first at lower quality (game+0x135549D): the
+// small, prop-like groups that only cast in the props mode.
+constexpr bool prop_group(std::uint32_t kind) {
+    return kind == 2 || kind == 3 || kind == 5;
+}
 // Objects with flag bit 44 (props, signs, smashables) are distance-culled from the camera and
 // dropped from every other pass at game+0x1354379, where al = flags >> 44, r15 = object
 // (radius +0xC8, centre +0xCC) and [r10] = pass views (0xC0 each, eye at +0xA0, z negated).
@@ -91,7 +97,7 @@ std::atomic<FH2Hook*> proxy_patch{nullptr};
 std::atomic<FH2Hook*> cull_patches[queue_slots]{};
 std::atomic<bool> generator_checked{false};
 std::atomic<bool> prop_occlusion{false};
-std::atomic<FH2Hook*> foliage_hooks[2]{};
+std::atomic<FH2Hook*> group_hook{nullptr};
 std::atomic<FH2Hook*> prop_hook{nullptr};
 float prop_distance = default_prop_distance;
 wchar_t ini_path[MAX_PATH];
@@ -151,18 +157,22 @@ constexpr Address projector = 0x78;
 constexpr std::uint32_t shadow_map = 2;
 constexpr float min_headlight_range = 5.0f;
 std::unordered_map<Address, std::uint32_t> shadowed;
+std::atomic<bool> maps_kept{false};
 
 void raise_shadow_type(Address preset, std::uint32_t* type) {
     shadowed[preset] = *type;
     *type = shadow_map;
+    maps_kept = true;
 }
 
-void restore_shadow_type(Address preset, std::uint32_t* type) {
-    if (shadowed.empty()) return;
+// A lit spot keeps the type it was created with, so a preset raised earlier stays at type 2 while
+// shadows are off; its map is still allocated and drawn, just without casters (see draw_shadows).
+bool kept_shadow_map(Address preset, const std::uint32_t* type) {
     const auto raised = shadowed.find(preset);
-    if (raised == shadowed.end()) return;
-    if (*type == shadow_map) *type = raised->second;
+    if (raised == shadowed.end()) return false;
+    if (*type == shadow_map) return true;
     shadowed.erase(raised);
+    return false;
 }
 
 bool headlight_projector(Address preset) {
@@ -200,19 +210,17 @@ Eligibility active_shadow_spot(Address system, bool shadows) {
                 const bool headlight_range = load<float>(preset + range) >= min_headlight_range;
                 const bool headlamp = headlight_projector(preset);
                 if (headlight_range && headlamp) dim_halogen(preset);
-                if (!shadows) {
-                    // A spot left at type 2 without a shadow map isn't lit at all, so presets
-                    // switched on earlier go back to their stock type.
-                    restore_shadow_type(preset, type);
+                if (*type == shadow_map && !headlight_range && headlamp) {
+                    // BetterBlinkers clones a headlamp preset for its short indicator beams.
+                    *type = 0;
+                } else if (!shadows) {
+                    if (kept_shadow_map(preset, type)) result = Eligibility::active;
                 } else if (*type != shadow_map && headlight_range && headlamp) {
                     // Every car using a headlight projector qualifies, so no car file needs tag 10.
                     raise_shadow_type(preset, type);
                     if (!headlights_found.exchange(true)) {
                         api->log(mod, "Headlight projectors found; their spots now request shadow maps.");
                     }
-                } else if (*type == shadow_map && !headlight_range && headlamp) {
-                    // BetterBlinkers clones a headlamp preset for its short indicator beams.
-                    *type = 0;
                 }
                 if (shadows && *type == shadow_map) result = Eligibility::active;
             }
@@ -255,11 +263,31 @@ void set_world_casters(Address generator, bool on) {
     }
 }
 
+// Caster bytes per queue slot (+0xC8 world, +0xC9 cars, +0xCA, +0xCB); the slot constructor
+// (game+0x111F5B0) sets them to 0, 1, 0, 0 once, so they are saved before blanking.
+constexpr Address caster_flags = world_caster_flag;
+std::uint32_t saved_casters[queue_slots];
+bool casters_blanked;
+
+void blank_casters(Address generator, bool blank) {
+    if (!blank && !casters_blanked) return;
+    for (std::uint32_t i = 0; i < queue_slots; ++i) {
+        auto* flags = reinterpret_cast<std::uint32_t*>(generator + caster_flags + i * queue_stride);
+        if (!blank) *flags = saved_casters[i] & ~0xFFu;
+        else {
+            if (!casters_blanked) saved_casters[i] = *flags;
+            *flags = 0;
+        }
+    }
+    casters_blanked = blank;
+}
+
 void draw_shadows(FH2Context* context, void*) {
     if (layout_error.load()) return;
     const bool active = enabled.load();
     const bool world = active && world_occlusion.load();
-    if (!active && !world_flags_written.load()) return;
+    const bool kept = !active && maps_kept.load();
+    if (!active && !kept && !world_flags_written.load() && !casters_blanked) return;
     bool invalid = false;
     __try {
         invalid = load<Address>(context->r14) != game_base + generator_vtable;
@@ -267,12 +295,19 @@ void draw_shadows(FH2Context* context, void*) {
             load<Address>(game_base + generator_global) != context->r14) {
             api->log(mod, "The camera cull uses another shadow generator; world shadows may stay empty.");
         }
-        if (!invalid && (world || world_flags_written.load())) {
-            // Restores the stock cars-only mask once the feature is switched off.
-            set_world_casters(context->r14, world);
-            world_flags_written = world;
+        if (!invalid) {
+            // Shadows off: the maps of the headlights raised earlier are still drawn so the spots
+            // stay lit, but with no casters they are empty.
+            blank_casters(context->r14, kept);
+            if (kept) {
+                world_flags_written = false;
+            } else if (world || world_flags_written.load()) {
+                // Restores the stock cars-only mask once the feature is switched off.
+                set_world_casters(context->r14, world);
+                world_flags_written = world;
+            }
         }
-        for (std::uint32_t i = 0; active && !invalid && i < queue_slots; ++i) {
+        for (std::uint32_t i = 0; (active || kept) && !invalid && i < queue_slots; ++i) {
             if (load<std::uint8_t>(context->r14 + first_queued_flag + i * queue_stride)) {
                 // This copy of the pass argument is local to the current draw.
                 *reinterpret_cast<std::uint8_t*>(context->rbp + 0x358) = 1;
@@ -290,12 +325,14 @@ struct PassCounts {
     std::uint32_t terrain;
     std::uint32_t listed;
     std::uint32_t drawn;
-    std::uint32_t foliage;
+    std::uint32_t groups;
+    std::uint32_t borrowed;
     std::uint32_t props;
 };
 PassCounts counts[last_pass + 1];
 ULONGLONG next_report;
 std::uint32_t reports;
+void log_group_kinds();
 
 std::uint32_t list_pass(const FH2Context* context) {
     const auto offset = context->r14 - context->rbp;
@@ -313,18 +350,20 @@ void count_track_draw(FH2Context* context, void*) {
     if (!next_report) next_report = now + 5000;
     if (now < next_report) return;
     next_report = now + 5000;
-    char line[512];
+    char line[640];
     int length = std::snprintf(line, sizeof(line),
-        "World shadow draws per 5 s (pass: draws/terrain/listed/drawn/foliage/props):");
+        "World shadow draws per 5 s (pass: draws/terrain/listed/drawn/groups/borrowed/props):");
     for (auto p = first_pass; p <= last_pass && length > 0 && length < static_cast<int>(sizeof(line)); ++p) {
         const auto& c = counts[p];
-        length += std::snprintf(line + length, sizeof(line) - length, " %u:%u/%u/%u/%u/%u/%u", p, c.draws,
-            c.terrain, c.listed, c.drawn, c.foliage, c.props);
+        length += std::snprintf(line + length, sizeof(line) - length, " %u:%u/%u/%u/%u/%u/%u/%u", p, c.draws,
+            c.terrain, c.listed, c.drawn, c.groups, c.borrowed, c.props);
     }
     api->log(mod, line);
     std::memset(counts, 0, sizeof(counts));
+    ++reports;
+    if (reports == 2 || reports == 12) log_group_kinds();
     // Twelve reports (a minute) are enough to diagnose a scene without flooding the log.
-    if (++reports >= 12) diagnostics = false;
+    if (reports >= 12) diagnostics = false;
 }
 
 void count_instance_list(FH2Context* context, void*) {
@@ -346,10 +385,83 @@ bool spot_pass(std::uint64_t pass) {
     return pass >= first_spot_pass && pass < first_spot_pass + queue_slots;
 }
 
-void file_foliage(FH2Context* context, void*) {
-    if (!world_occlusion.load() || !spot_pass(context->rdi)) return;
-    *reinterpret_cast<std::uint8_t*>(context->r14 + context->rdi * 8 + 1) = static_cast<std::uint8_t>(context->rax);
-    if (diagnostics.load()) ++counts[context->rdi].foliage;
+struct GroupKind {
+    std::atomic<std::uint64_t> key;
+    std::atomic<std::uint32_t> seen;
+    std::atomic<std::uint32_t> borrowed;
+};
+GroupKind group_kinds[16];
+
+void note_group(Address group, std::uint32_t kind, bool borrowed) {
+    const auto key = (load<Address>(group) - game_base) << 8 | kind;
+    for (auto& entry : group_kinds) {
+        auto current = entry.key.load();
+        if (current == 0 && entry.key.compare_exchange_strong(current, key)) current = key;
+        if (current != key) continue;
+        ++entry.seen;
+        if (borrowed) ++entry.borrowed;
+        return;
+    }
+}
+
+bool group_in_reach(Address group, Address view, float reach) {
+    using Bounds = const float* (*)(Address);
+    const auto bounds = reinterpret_cast<Bounds>(load<Address>(load<Address>(group) + 8))(group);
+    if (!bounds) return false;
+    float distance = 0.0f;
+    float radius = 0.0f;
+    for (int axis = 0; axis < 3; ++axis) {
+        const float centre = (bounds[axis] + bounds[axis + 4]) * 0.5f;
+        const float half = (bounds[axis + 4] - bounds[axis]) * 0.5f;
+        const float d = load<float>(view + 0xA0 + axis * 4) - centre;
+        distance += d * d;
+        radius += half * half;
+    }
+    const float limit = reach + std::sqrt(radius);
+    return distance <= limit * limit;
+}
+
+void borrow_camera_group(FH2Context* context, void*) {
+    const auto pass = context->r13;
+    if (!world_occlusion.load() || !spot_pass(pass) || context->r15 != 1) return;
+    const auto group = context->rsi;
+    __try {
+        const auto kind = load<std::uint32_t>(group + 0x38);
+        const bool prop = prop_group(kind);
+        bool borrowed = false;
+        if (!(context->rax & 0xFF) && (!prop || prop_occlusion.load())) {
+            // The spot pass draws sub-lists 1 and 6; the camera may have filed the group elsewhere
+            // (foliage), so its first drawn sub-list provides the LOD.
+            std::uint8_t lod = 0;
+            for (std::uint64_t sub = 0; sub < 7 && !lod; ++sub) {
+                lod = load<std::uint8_t>(group + 0x5C + camera_pass * 7 + sub);
+            }
+            const auto view = load<Address>(context->rdi + 0xA0) + 0x560 + pass * 0xC0;
+            if (lod && group_in_reach(group, view, prop ? prop_distance : world_group_distance)) {
+                context->rax = (context->rax & ~std::uint64_t{0xFF}) | lod;
+                borrowed = true;
+            }
+        }
+        if (diagnostics.load()) {
+            if (context->rax & 0xFF) ++counts[pass].groups;
+            if (borrowed) ++counts[pass].borrowed;
+            note_group(group, kind, borrowed);
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }
+}
+
+void log_group_kinds() {
+    char line[768];
+    int length = std::snprintf(line, sizeof(line), "Shadow groups (vtable/kind: seen/borrowed):");
+    for (const auto& entry : group_kinds) {
+        const auto key = entry.key.load();
+        if (!key || length <= 0 || length >= static_cast<int>(sizeof(line))) continue;
+        length += std::snprintf(line + length, sizeof(line) - length, " %llx/%u: %u/%u",
+            static_cast<unsigned long long>(key >> 8), static_cast<unsigned>(key & 0xFF), entry.seen.load(),
+            entry.borrowed.load());
+    }
+    api->log(mod, line);
 }
 
 void keep_near_props(FH2Context* context, void*) {
@@ -387,7 +499,7 @@ void apply_world(bool on) {
     for (const auto& patch : cull_patches) toggle(patch.load(), on);
     toggle(proxy_patch.load(), on);
     toggle(terrain_patch.load(), on);
-    for (const auto& hook : foliage_hooks) toggle(hook.load(), on);
+    toggle(group_hook.load(), on);
     toggle(prop_hook.load(), on && prop_occlusion.load());
 }
 
@@ -450,12 +562,10 @@ DWORD WINAPI install(LPVOID) {
     } else {
         api->log(mod, "Terrain was not added to headlight shadows: game bytes did not match.");
     }
-    foliage_hooks[0] = hook_spot_filter(base, foliage_site, foliage_code, sizeof(foliage_code),
-        "Spot shadows draw trees and foliage", file_foliage);
-    foliage_hooks[1] = hook_spot_filter(base, detail_site, detail_code, sizeof(detail_code),
-        "Spot shadows draw detail meshes", file_foliage);
-    if (!foliage_hooks[0].load() || !foliage_hooks[1].load()) {
-        api->log(mod, "Trees may not block headlights: the foliage filter could not be hooked.");
+    group_hook = hook_spot_filter(base, group_site, group_code, sizeof(group_code),
+        "Spot shadows draw instanced trees and props", borrow_camera_group);
+    if (!group_hook.load()) {
+        api->log(mod, "Trees may not block headlights: the instanced group test could not be hooked.");
     }
     prop_hook = hook_spot_filter(base, prop_site, prop_code, sizeof(prop_code),
         "Spot shadows draw nearby props", keep_near_props);
