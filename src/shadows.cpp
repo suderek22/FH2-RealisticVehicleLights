@@ -61,17 +61,22 @@ constexpr std::uint32_t last_pass = 16;
 constexpr std::uint32_t first_spot_pass = 13;
 // Instanced groups (trees, rocks, lamp posts, signs, intact props) are culled per pass and sub-list
 // by their own virtual test (vtable +0x30, game+0x1875220). The pass picks a cull type from the
-// table at game+0x2F59DE0 (two object classes per pass); the headlight passes 13..16 use type 7,
-// for which the assets have no distance band, so the instance list (obj+0xD8+(pass*7+sub)*4,
-// filled by the cull and drawn by game+0x1870CD0) always stayed empty. The table is also read when
-// an object loads (game+0x18664A7) to give each pass with a band its own list, so it is patched at
-// startup: class 0 uses type 4 for passes 13..16, the sun near-cascade band that trees and props
-// already cast sun shadows with. Class 1 stays at 9 (never casts), as for the sun cascades.
+// table at game+0x2F59DE0 (two object classes per pass); the headlight passes 13..16 use type 7
+// for class 0 and 9 (never) for class 1, and the assets have no type-7 band, so the instance list
+// (obj+0xD8+(pass*7+sub)*4, filled by the cull and drawn by game+0x1870CD0) always stayed empty.
+// The table is also read when an object loads (game+0x18664A7) to give each pass with a band its
+// own list, so it is patched at startup. Each band holds LOD items with distance windows; the
+// sun near-cascade band (type 4) only has the near LODs, which kept the range short.
 constexpr Address type_table = 0x2F59DE0;
 constexpr Address type_site = type_table + first_spot_pass * 8;
-constexpr unsigned char type_code[]{7, 0, 0, 0, 9, 0, 0, 0, 7, 0, 0, 0, 9, 0, 0, 0, 7, 0, 0, 0, 9, 0, 0, 0, 7, 0, 0, 0};
-constexpr unsigned char type_patch_code[]{
-    4, 0, 0, 0, 9, 0, 0, 0, 4, 0, 0, 0, 9, 0, 0, 0, 4, 0, 0, 0, 9, 0, 0, 0, 4, 0, 0, 0};
+constexpr unsigned char type_code[]{
+    7, 0, 0, 0, 9, 0, 0, 0, 7, 0, 0, 0, 9, 0, 0, 0, 7, 0, 0, 0, 9, 0, 0, 0, 7, 0, 0, 0, 9, 0, 0, 0};
+// GroupCullType=1 (default) gives the headlight passes the camera band for both classes: the same
+// LOD items the camera draws at each distance, so a group keeps a caster as far as it is drawn.
+// GroupCullType=4 is the 0.5 behaviour (sun near-cascade band, class 1 never casts).
+constexpr int camera_cull_type = 1;
+constexpr int sun_cull_type = 4;
+int group_cull_type = camera_cull_type;
 // The test's LOD byte is stored at group + 0x5C + pass * 7 + sub (rsi = group, r13 = pass,
 // al = result, [rdi+0xA0] = cull context, views at context + 0x560, 0xC0 each, eye at +0xA0).
 constexpr Address group_site = 0x135582B;
@@ -82,10 +87,11 @@ constexpr unsigned char scale_code[]{0x48, 0x8B, 0xCE, 0x41, 0xFF, 0x50, 0x30};
 // Inside the test, before the instance culls (rsi = view): xmm6 and xmm7 hold the squared distances
 // from the light to the group's bounds, checked against each instance's LOD limits. The test's own
 // scale argument is skipped for instances flagged at +0x28 (most trees and props), so the range is
-// applied to the distances instead.
+// applied to the distances instead: values above 1 pick finer LODs than the camera draws. The hook
+// also feeds the distance diagnostics.
 constexpr Address range_site = 0x1875370;
 constexpr unsigned char range_code[]{0xC5, 0xFA, 0x11, 0x74, 0x24, 0x38, 0xC5, 0xFA, 0x11, 0x7C, 0x24, 0x30};
-constexpr float default_group_range = 3.0f;
+constexpr float default_group_range = 1.0f;
 // Before each headlight shadow map is drawn: rbp + 0x110 is the frame's own copy of the slot's
 // projection, used only to render the map (lighting reads the slot). Scaling its depth offset term
 // stores every caster as if it were a few percent further away, a depth bias that grows with
@@ -131,6 +137,7 @@ float prop_distance = default_prop_distance;
 float group_range = default_group_range;
 float depth_bias = default_depth_bias;
 thread_local Address spot_view;
+thread_local float tested_near = -1.0f;
 FH2Hook* type_patch;
 wchar_t ini_path[MAX_PATH];
 
@@ -365,6 +372,7 @@ PassCounts counts[last_pass + 1];
 ULONGLONG next_report;
 std::uint32_t reports;
 void log_group_kinds();
+void log_group_range();
 void log_bias();
 std::atomic<std::uint32_t> biased_maps;
 std::atomic<std::uint32_t> unbiased_maps;
@@ -396,7 +404,10 @@ void count_track_draw(FH2Context* context, void*) {
     api->log(mod, line);
     std::memset(counts, 0, sizeof(counts));
     ++reports;
-    if (reports == 2 || reports == 12) log_group_kinds();
+    if (reports == 2 || reports == 12) {
+        log_group_kinds();
+        log_group_range();
+    }
     if (reports == 2) log_bias();
     // Twelve reports (a minute) are enough to diagnose a scene without flooding the log.
     if (reports >= 12) diagnostics = false;
@@ -462,13 +473,98 @@ void note_group(Address group, std::uint32_t kind, bool native, bool dropped) {
 
 void note_spot_view(FH2Context* context, void*) {
     spot_view = spot_pass(static_cast<std::uint32_t>(context->r9)) ? context->rdx : 0;
+    tested_near = -1.0f;
+}
+
+// Diagnostics: how far (metres from the headlight to the group's bounds) the groups were that
+// reached the instance culls, and how many of them got a caster.
+constexpr float bucket_limits[]{25.0f, 50.0f, 100.0f, 200.0f};
+constexpr int bucket_count = 5;
+std::atomic<std::uint32_t> reached[bucket_count];
+std::atomic<std::uint32_t> passed[bucket_count];
+
+int bucket(float metres) {
+    int b = 0;
+    while (b < bucket_count - 1 && metres >= bucket_limits[b]) ++b;
+    return b;
+}
+
+// The first few objects' LOD windows (metres) in the band the headlight passes now use.
+constexpr int band_dumps = 8;
+std::atomic<int> band_dumps_taken{0};
+char band_lines[band_dumps][320];
+std::atomic<bool> band_line_ready[band_dumps];
+std::atomic<std::int64_t> band_keys[band_dumps];
+
+void dump_band(Address object, std::uint32_t type, std::uint32_t subcat) {
+    const auto cls = load<std::int32_t>(object + 0x10);
+    const auto band_a = load<std::int32_t>(object + 0x18 + ((type + 6) * 3 + subcat) * 4);
+    std::int64_t key = (std::int64_t{cls} << 40) | (std::int64_t{subcat} << 32) | 1;
+    if (band_a >= 0) {
+        const auto rec = load<Address>(object + 0x18 + 0x30) + band_a * 32;
+        key |= static_cast<std::int64_t>((load<Address>(rec + 8) - load<Address>(rec)) / 0x38) << 24;
+        key |= static_cast<std::int64_t>(std::sqrt(load<float>(rec + 0x18))) & 0xFFFFFF;
+    }
+    for (const auto& seen : band_keys) {
+        if (seen.load() == key) return;
+    }
+    const int slot = band_dumps_taken.fetch_add(1);
+    if (slot >= band_dumps) return;
+    band_keys[slot] = key;
+    char* line = band_lines[slot];
+    int length = std::snprintf(line, 320, "Group band: class %d type %u subcat %u", cls, type, subcat);
+    for (int set_index = 0; set_index < 2; ++set_index) {
+        const auto set = object + (set_index ? 0x398 : 0x18);
+        const auto band = load<std::int32_t>(set + ((type + 6) * 3 + subcat) * 4);
+        if (length > 0 && length < 320) length += std::snprintf(line + length, 320 - length, " | set %c", "AB"[set_index]);
+        if (band < 0) continue;
+        const auto rec = load<Address>(set + 0x30) + band * 32;
+        const auto items = load<Address>(rec);
+        const auto count = (load<Address>(rec + 8) - items) / 0x38;
+        if (length > 0 && length < 320) {
+            length += std::snprintf(line + length, 320 - length, " %.0f..%.0f m:", std::sqrt(load<float>(rec + 0x1C)),
+                std::sqrt(load<float>(rec + 0x18)));
+        }
+        for (Address i = 0; i < count && i < 6; ++i) {
+            const auto item = load<Address>(load<Address>(items + i * 0x38 + 8) + 0x40);
+            if (length <= 0 || length >= 320) break;
+            length += std::snprintf(line + length, 320 - length, " [%.0f..%.0f%s]", std::sqrt(load<float>(item + 0x10)),
+                std::sqrt(load<float>(item + 0x14)), load<std::uint8_t>(item + 0x28) ? " f" : "");
+        }
+    }
+    band_line_ready[slot] = true;
 }
 
 void widen_group_range(FH2Context* context, void*) {
     if (!spot_view || context->rsi != spot_view) return;
+    if (diagnostics.load()) {
+        tested_near = std::sqrt(context->xmm[7].f[0]);
+        ++reached[bucket(tested_near)];
+        __try {
+            if (band_dumps_taken.load() < band_dumps) {
+                dump_band(context->rdi, static_cast<std::uint32_t>(context->r12),
+                    static_cast<std::uint32_t>(context->rbp));
+            }
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+        }
+    }
+    if (group_range == 1.0f) return;
     const float shrink = 1.0f / (group_range * group_range);
     context->xmm[6].f[0] *= shrink;
     context->xmm[7].f[0] *= shrink;
+}
+
+void log_group_range() {
+    char line[320];
+    int length = std::snprintf(line, sizeof(line),
+        "Headlight group culls by distance (<25/<50/<100/<200/more m, reached/passed):");
+    for (int b = 0; b < bucket_count && length > 0 && length < static_cast<int>(sizeof(line)); ++b) {
+        length += std::snprintf(line + length, sizeof(line) - length, " %u/%u", reached[b].load(), passed[b].load());
+    }
+    api->log(mod, line);
+    for (int i = 0; i < band_dumps; ++i) {
+        if (band_line_ready[i].exchange(false)) api->log(mod, band_lines[i]);
+    }
 }
 
 void bias_shadow_depth(FH2Context* context, void*) {
@@ -527,7 +623,10 @@ void gate_group(FH2Context* context, void*) {
         const auto kind = load<std::uint32_t>(group + 0x38);
         const bool native = (context->rax & 0xFF) != 0;
         bool dropped = false;
-        if (native && prop_group(kind)) {
+        // Class 1 objects never cast sun shadows; they only cast headlight shadows as props.
+        const auto object = load<Address>(group + (kind == 1 ? 0x128 : 0x100));
+        const bool prop = prop_group(kind) || (object && load<std::int32_t>(object + 0x10) == 1);
+        if (native && prop) {
             const auto view = load<Address>(context->rdi + 0xA0) + 0x560 + pass * 0xC0;
             if (!prop_occlusion.load() || !group_in_reach(group, view, prop_distance)) {
                 context->rax &= ~std::uint64_t{0xFF};
@@ -538,7 +637,9 @@ void gate_group(FH2Context* context, void*) {
             if (context->rax & 0xFF) ++counts[pass].groups;
             if (dropped) ++counts[pass].dropped;
             note_group(group, kind, native, dropped);
+            if (native && tested_near >= 0.0f) ++passed[bucket(tested_near)];
         }
+        tested_near = -1.0f;
     } __except (EXCEPTION_EXECUTE_HANDLER) {
     }
 }
@@ -657,7 +758,14 @@ DWORD WINAPI install(LPVOID) {
     }
     // Applied at startup in every mode: lists are only made for objects that load while it is set,
     // and the headlight passes are only culled in the world modes.
-    type_patch = api->patch_bytes(mod, "Spot shadows cull instanced groups with the sun shadow band",
+    unsigned char type_patch_code[sizeof(type_code)];
+    std::memcpy(type_patch_code, type_code, sizeof(type_code));
+    for (std::size_t at = 0; at < sizeof(type_code); at += 4) {
+        const bool class0 = at % 8 == 0;
+        type_patch_code[at] = static_cast<unsigned char>(
+            class0 || group_cull_type == camera_cull_type ? group_cull_type : 9);
+    }
+    type_patch = api->patch_bytes(mod, "Spot shadows cull instanced groups with the camera LOD band",
         reinterpret_cast<void*>(base + type_site), type_code, type_patch_code, sizeof(type_code));
     if (type_patch) api->enable_hooks(mod, type_patch);
     else api->log(mod, "Trees will not block headlights: the group cull table did not match.");
@@ -708,6 +816,7 @@ void set_mode(int mode) {
         std::memset(counts, 0, sizeof(counts));
         next_report = 0;
         reports = 0;
+        for (int b = 0; b < bucket_count; ++b) reached[b] = passed[b] = 0;
         diagnostics = true;
     }
     apply_world(mode >= mode_world);
@@ -784,10 +893,16 @@ FH2MOD_EXPORT int fh2mod_init(const FH2ModApi* platform) {
         }
         // Only in the ini: multiplies how far instanced trees and props cast headlight shadows.
         if (!GetPrivateProfileStringW(L"Shadows", L"GroupShadowRange", L"", text, 16, ini_path)) {
-            WritePrivateProfileStringW(L"Shadows", L"GroupShadowRange", L"3.0", ini_path);
+            WritePrivateProfileStringW(L"Shadows", L"GroupShadowRange", L"1.0", ini_path);
         } else {
             const float range = static_cast<float>(_wtof(text));
             group_range = range >= 0.5f && range <= 8.0f ? range : default_group_range;
+        }
+        // Only in the ini, read at startup: 1 = the camera's LODs (default), 4 = sun shadow LODs.
+        const auto cull_type = static_cast<int>(GetPrivateProfileIntW(L"Shadows", L"GroupCullType", -1, ini_path));
+        if (cull_type == sun_cull_type) group_cull_type = sun_cull_type;
+        else if (cull_type != camera_cull_type) {
+            WritePrivateProfileStringW(L"Shadows", L"GroupCullType", L"1", ini_path);
         }
         // Only in the ini: how much further than they are casters are stored in the shadow maps.
         if (!GetPrivateProfileStringW(L"Shadows", L"ShadowDepthBias", L"", text, 16, ini_path)) {
