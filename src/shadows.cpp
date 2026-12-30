@@ -76,11 +76,23 @@ constexpr unsigned char type_patch_code[]{
 // al = result, [rdi+0xA0] = cull context, views at context + 0x560, 0xC0 each, eye at +0xA0).
 constexpr Address group_site = 0x135582B;
 constexpr unsigned char group_code[]{0x42, 0x88, 0x44, 0x31, 0x5C};
-// Just before that test (rcx = group, rdx = view, xmm2 = distance scale, r9d = pass): the band
-// limits are compared with distance / scale, so a scale above 1 keeps groups casting further out.
+// Just before that test (rcx = group, rdx = view, r9d = pass): remembers which view is a headlight.
 constexpr Address scale_site = 0x135581A;
 constexpr unsigned char scale_code[]{0x48, 0x8B, 0xCE, 0x41, 0xFF, 0x50, 0x30};
-constexpr float default_group_range = 1.0f;
+// Inside the test, before the instance culls (rsi = view): xmm6 and xmm7 hold the squared distances
+// from the light to the group's bounds, checked against each instance's LOD limits. The test's own
+// scale argument is skipped for instances flagged at +0x28 (most trees and props), so the range is
+// applied to the distances instead.
+constexpr Address range_site = 0x1875370;
+constexpr unsigned char range_code[]{0xC5, 0xFA, 0x11, 0x74, 0x24, 0x38, 0xC5, 0xFA, 0x11, 0x7C, 0x24, 0x30};
+constexpr float default_group_range = 3.0f;
+// Before each headlight shadow map is drawn: rbp + 0x110 is the frame's own copy of the slot's
+// projection, used only to render the map (lighting reads the slot). Scaling its depth offset term
+// stores every caster as if it were a few percent further away, a depth bias that grows with
+// distance and removes the striped self-shadowing on lit trunks and ground.
+constexpr Address bias_site = 0x1132664;
+constexpr unsigned char bias_code[]{0x4C, 0x8D, 0x8D, 0x10, 0x01, 0x00, 0x00};
+constexpr float default_depth_bias = 0.025f;
 // Group kinds 2, 3 and 5 lose their sun shadows first at lower quality (game+0x135549D): the
 // small, prop-like groups that only cast in the props mode.
 constexpr bool prop_group(std::uint32_t kind) {
@@ -113,9 +125,12 @@ std::atomic<bool> prop_occlusion{false};
 std::atomic<FH2Hook*> group_hook{nullptr};
 std::atomic<FH2Hook*> prop_hook{nullptr};
 std::atomic<FH2Hook*> scale_hook{nullptr};
+std::atomic<FH2Hook*> range_hook{nullptr};
 std::atomic<FH2Hook*> diagnostic_hooks[3]{};
 float prop_distance = default_prop_distance;
 float group_range = default_group_range;
+float depth_bias = default_depth_bias;
+thread_local Address spot_view;
 FH2Hook* type_patch;
 wchar_t ini_path[MAX_PATH];
 
@@ -350,7 +365,10 @@ PassCounts counts[last_pass + 1];
 ULONGLONG next_report;
 std::uint32_t reports;
 void log_group_kinds();
-
+void log_bias();
+std::atomic<std::uint32_t> biased_maps;
+std::atomic<std::uint32_t> unbiased_maps;
+std::atomic<float> last_offset;
 std::uint32_t list_pass(const FH2Context* context) {
     const auto offset = context->r14 - context->rbp;
     return offset % 0x18 ? 0 : static_cast<std::uint32_t>(offset / 0x18 / 7);
@@ -379,6 +397,7 @@ void count_track_draw(FH2Context* context, void*) {
     std::memset(counts, 0, sizeof(counts));
     ++reports;
     if (reports == 2 || reports == 12) log_group_kinds();
+    if (reports == 2) log_bias();
     // Twelve reports (a minute) are enough to diagnose a scene without flooding the log.
     if (reports >= 12) diagnostics = false;
 }
@@ -441,9 +460,46 @@ void note_group(Address group, std::uint32_t kind, bool native, bool dropped) {
     }
 }
 
-void scale_group_range(FH2Context* context, void*) {
-    if (!world_occlusion.load() || !spot_pass(static_cast<std::uint32_t>(context->r9))) return;
-    context->xmm[2].f[0] *= group_range;
+void note_spot_view(FH2Context* context, void*) {
+    spot_view = spot_pass(static_cast<std::uint32_t>(context->r9)) ? context->rdx : 0;
+}
+
+void widen_group_range(FH2Context* context, void*) {
+    if (!spot_view || context->rsi != spot_view) return;
+    const float shrink = 1.0f / (group_range * group_range);
+    context->xmm[6].f[0] *= shrink;
+    context->xmm[7].f[0] *= shrink;
+}
+
+void bias_shadow_depth(FH2Context* context, void*) {
+    if (depth_bias <= 0.0f) return;
+    __try {
+        auto* m = reinterpret_cast<float*>(context->rbp + 0x110);
+        // A perspective projection has w = +-z: the 1 sits at [2][3] (row vectors) or [3][2]
+        // (column vectors), and the other of the two is the depth offset term.
+        if (std::fabs(m[15]) > 1e-4f) {
+            ++unbiased_maps;
+            return;
+        }
+        float* offset = nullptr;
+        if (std::fabs(std::fabs(m[11]) - 1.0f) < 1e-4f) offset = &m[14];
+        else if (std::fabs(std::fabs(m[14]) - 1.0f) < 1e-4f) offset = &m[11];
+        if (!offset) {
+            ++unbiased_maps;
+            return;
+        }
+        last_offset = *offset;
+        ++biased_maps;
+        *offset /= 1.0f + depth_bias;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }
+}
+
+void log_bias() {
+    char line[160];
+    std::snprintf(line, sizeof(line), "Shadow depth bias %.3f: %u maps biased, %u skipped (depth offset %.4f).",
+        depth_bias, biased_maps.load(), unbiased_maps.load(), last_offset.load());
+    api->log(mod, line);
 }
 
 bool group_in_reach(Address group, Address view, float reach) {
@@ -535,6 +591,7 @@ void apply_world(bool on) {
     toggle(terrain_patch.load(), on);
     toggle(group_hook.load(), on);
     toggle(scale_hook.load(), on);
+    toggle(range_hook.load(), on);
     toggle(prop_hook.load(), on && prop_occlusion.load());
     for (const auto& hook : diagnostic_hooks) toggle(hook.load(), on);
 }
@@ -613,8 +670,18 @@ DWORD WINAPI install(LPVOID) {
         "Spot shadows draw nearby props", keep_near_props);
     if (!prop_hook.load()) api->log(mod, "Props will not block headlights: the prop filter could not be hooked.");
     scale_hook = hook_spot_filter(base, scale_site, scale_code, sizeof(scale_code),
-        "Spot shadows scale the instanced group range", scale_group_range);
-    if (!scale_hook.load()) api->log(mod, "Grouped props keep their short headlight shadow range.");
+        "Spot shadows find the headlight views", note_spot_view);
+    range_hook = hook_spot_filter(base, range_site, range_code, sizeof(range_code),
+        "Spot shadows widen the instanced group range", widen_group_range);
+    if (!scale_hook.load() || !range_hook.load()) {
+        api->log(mod, "Grouped props keep their short headlight shadow range.");
+    }
+    if (const auto bias = hook_spot_filter(base, bias_site, bias_code, sizeof(bias_code),
+            "Spot shadow maps get a depth bias", bias_shadow_depth)) {
+        api->enable_hooks(mod, bias);
+    } else {
+        api->log(mod, "Headlight shadow maps keep their stock depth bias: game bytes did not match.");
+    }
     hook_diagnostic(base, track_draw_site, track_draw_code, sizeof(track_draw_code),
         "Count world shadow draws", count_track_draw, diagnostic_hooks[0]);
     hook_diagnostic(base, instance_list_site, instance_list_code, sizeof(instance_list_code),
@@ -717,10 +784,17 @@ FH2MOD_EXPORT int fh2mod_init(const FH2ModApi* platform) {
         }
         // Only in the ini: multiplies how far instanced trees and props cast headlight shadows.
         if (!GetPrivateProfileStringW(L"Shadows", L"GroupShadowRange", L"", text, 16, ini_path)) {
-            WritePrivateProfileStringW(L"Shadows", L"GroupShadowRange", L"1.0", ini_path);
+            WritePrivateProfileStringW(L"Shadows", L"GroupShadowRange", L"3.0", ini_path);
         } else {
             const float range = static_cast<float>(_wtof(text));
-            group_range = range >= 0.5f && range <= 4.0f ? range : default_group_range;
+            group_range = range >= 0.5f && range <= 8.0f ? range : default_group_range;
+        }
+        // Only in the ini: how much further than they are casters are stored in the shadow maps.
+        if (!GetPrivateProfileStringW(L"Shadows", L"ShadowDepthBias", L"", text, 16, ini_path)) {
+            WritePrivateProfileStringW(L"Shadows", L"ShadowDepthBias", L"0.025", ini_path);
+        } else {
+            const float bias = static_cast<float>(_wtof(text));
+            depth_bias = bias >= 0.0f && bias <= 0.2f ? bias : default_depth_bias;
         }
     }
     set_mode(mode);
