@@ -36,6 +36,13 @@ constexpr unsigned char proxy_code[]{0x8D, 0x46, 0xFA, 0x83, 0xF8, 0x06, 0x76, 0
 constexpr unsigned char proxy_patch_code[]{0x8D, 0x46, 0xFA, 0x83, 0xF8, 0x0A, 0x76, 0x18};
 // TrackPresentation11's shadow draw (game+0x13A6A40) renders the terrain heightfield through
 // game+0x13A11B0 only for passes 10..12; widening it to 10..16 adds the spot passes 13..16.
+// The camera cull (game+0x1335FC5..0x13361D2) gives a queued slot its pass 13+i, frustum and
+// instance lists only if the slot's queued byte (slot+0xB0) is set when the cull runs. The shadow
+// draw clears that byte, and the cull runs before the headlights queue again, so world objects
+// never reached the spot lists. The four tests read the slot's world caster byte (slot+0xC8)
+// instead, which draw_shadows keeps at 1 for the slots drawn in the previous frame.
+constexpr Address cull_sites[queue_slots]{0x1335FC5, 0x1336066, 0x133611C, 0x13361D2};
+constexpr Address generator_global = 0x36609A0;
 constexpr Address terrain_site = 0x13A6BCB;
 constexpr unsigned char terrain_code[]{0x41, 0x8D, 0x45, 0xF6, 0x83, 0xF8, 0x02};
 constexpr unsigned char terrain_patch_code[]{0x41, 0x8D, 0x45, 0xF6, 0x83, 0xF8, 0x06};
@@ -65,6 +72,8 @@ std::atomic<bool> world_flags_written{false};
 std::atomic<bool> layout_error{false};
 std::atomic<bool> headlights_found{false};
 std::atomic<FH2Hook*> proxy_patch{nullptr};
+std::atomic<FH2Hook*> cull_patches[queue_slots]{};
+std::atomic<bool> generator_checked{false};
 wchar_t ini_path[MAX_PATH];
 
 struct Records {
@@ -204,7 +213,9 @@ void select_shadows(FH2Context* context, void*) {
 
 void set_world_casters(Address generator, bool on) {
     for (std::uint32_t i = 0; i < queue_slots; ++i) {
-        *reinterpret_cast<std::uint8_t*>(generator + world_caster_flag + i * queue_stride) = on ? 1 : 0;
+        const auto slot = i * queue_stride;
+        const bool queued = load<std::uint8_t>(generator + first_queued_flag + slot) != 0;
+        *reinterpret_cast<std::uint8_t*>(generator + world_caster_flag + slot) = on && queued ? 1 : 0;
     }
 }
 
@@ -215,9 +226,12 @@ void draw_shadows(FH2Context* context, void*) {
     if (!active && !world_flags_written.load()) return;
     bool invalid = false;
     __try {
-        if (load<Address>(context->r14) != game_base + generator_vtable) {
-            invalid = true;
-        } else if (world || world_flags_written.load()) {
+        invalid = load<Address>(context->r14) != game_base + generator_vtable;
+        if (!invalid && world && !generator_checked.exchange(true) &&
+            load<Address>(game_base + generator_global) != context->r14) {
+            api->log(mod, "The camera cull uses another shadow generator; world shadows may stay empty.");
+        }
+        if (!invalid && (world || world_flags_written.load())) {
             // Restores the stock cars-only mask once the feature is switched off.
             set_world_casters(context->r14, world);
             world_flags_written = world;
@@ -300,12 +314,16 @@ void hook_diagnostic(Address base, Address site, const unsigned char* code, std:
     }
 }
 
+void toggle(FH2Hook* patch, bool on) {
+    if (!patch) return;
+    if (on) api->enable_hooks(mod, patch);
+    else api->disable_hooks(mod, patch);
+}
+
 void apply_world(bool on) {
-    for (const auto patch : {proxy_patch.load(), terrain_patch.load()}) {
-        if (!patch) continue;
-        if (on) api->enable_hooks(mod, patch);
-        else api->disable_hooks(mod, patch);
-    }
+    for (const auto& patch : cull_patches) toggle(patch.load(), on);
+    toggle(proxy_patch.load(), on);
+    toggle(terrain_patch.load(), on);
 }
 
 template <std::size_t N>
@@ -335,6 +353,20 @@ DWORD WINAPI install(LPVOID) {
         return 0;
     }
     api->log(mod, "Headlight shadow hooks are ready.");
+    for (std::uint32_t i = 0; i < queue_slots; ++i) {
+        // cmp byte ptr [rdi+disp32], 0 with disp32 moved from slot+0xB0 to slot+0xC8.
+        const auto queued = static_cast<std::uint32_t>(first_queued_flag + i * queue_stride);
+        const auto caster = static_cast<std::uint32_t>(world_caster_flag + i * queue_stride);
+        unsigned char expect[7]{0x80, 0xBF, 0, 0, 0, 0, 0x00};
+        unsigned char patched[7]{0x80, 0xBF, 0, 0, 0, 0, 0x00};
+        std::memcpy(expect + 2, &queued, 4);
+        std::memcpy(patched + 2, &caster, 4);
+        cull_patches[i] = api->patch_bytes(mod, "Spot shadow cull keeps the drawn headlights",
+            reinterpret_cast<void*>(base + cull_sites[i]), expect, patched, sizeof(expect));
+        if (!cull_patches[i].load()) {
+            api->log(mod, "A headlight slot was not added to the world shadow cull: game bytes did not match.");
+        }
+    }
     if (const auto patch = api->patch_bytes(mod, "Spot shadows draw world shadow proxies",
             reinterpret_cast<void*>(base + proxy_site), proxy_code, proxy_patch_code, sizeof(proxy_code))) {
         proxy_patch = patch;
