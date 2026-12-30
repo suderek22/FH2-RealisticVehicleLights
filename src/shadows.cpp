@@ -110,14 +110,11 @@ constexpr bool prop_group(std::uint32_t kind) {
 constexpr Address prop_site = 0x1354379;
 constexpr unsigned char prop_code[]{0xA8, 0x01, 0x74, 0x20, 0x83, 0xFE, 0x14};
 constexpr float default_prop_distance = 100.0f;
-// Single objects with LOD meshes (lamp posts, signs, gantries) pick a LOD at game+0x135455F:
-// xmm4 = xmm7 (squared distance from the pass position) * xmm10 (LOD scale), then game+0x1139200
-// drops them past their last LOD distance (r15 + 0xF0..0xF6) or in a band they have no mesh for.
-// The camera passes use the renderer's LOD scale (rbx + 0x1B18); the headlight passes use 1.0, so
-// these objects lost their headlight shadows far closer than they are drawn.
-constexpr Address lod_site = 0x135455F;
-constexpr unsigned char lod_code[]{0xC4, 0xC1, 0x42, 0x59, 0xE2};
-constexpr Address camera_lod_scale = 0x1B18;
+// Diagnostics at the start of the group cull (game+0x187525D: rdi = object, rcx = pass, r10 = sub-list,
+// r13d = set A list): which lists and bands each group kind has in the camera and headlight passes.
+constexpr Address lists_site = 0x187525D;
+constexpr unsigned char lists_code[]{0x46, 0x8B, 0xBC, 0x8F, 0x38, 0x04, 0x00, 0x00};
+constexpr Address subcat_table = 0x2F59E90;
 
 enum Mode : int { mode_off, mode_cars, mode_world, mode_props };
 
@@ -140,15 +137,12 @@ std::atomic<FH2Hook*> group_hook{nullptr};
 std::atomic<FH2Hook*> prop_hook{nullptr};
 std::atomic<FH2Hook*> scale_hook{nullptr};
 std::atomic<FH2Hook*> range_hook{nullptr};
-std::atomic<FH2Hook*> lod_hook{nullptr};
-std::atomic<std::uint32_t> lod_tests;
-std::atomic<std::uint32_t> lod_rescued;
-std::atomic<float> lod_camera_scale{-1.0f};
-std::atomic<FH2Hook*> diagnostic_hooks[3]{};
+std::atomic<FH2Hook*> diagnostic_hooks[4]{};
 float prop_distance = default_prop_distance;
 float group_range = default_group_range;
 float depth_bias = default_depth_bias;
 thread_local Address spot_view;
+thread_local std::uint32_t tested_kind = 7;
 thread_local float tested_near = -1.0f;
 FH2Hook* type_patch;
 wchar_t ini_path[MAX_PATH];
@@ -385,6 +379,7 @@ ULONGLONG next_report;
 std::uint32_t reports;
 void log_group_kinds();
 void log_group_range();
+void log_group_lists();
 void log_bias();
 std::atomic<std::uint32_t> biased_maps;
 std::atomic<std::uint32_t> unbiased_maps;
@@ -419,6 +414,7 @@ void count_track_draw(FH2Context* context, void*) {
     if (reports == 2 || reports == 12) {
         log_group_kinds();
         log_group_range();
+        log_group_lists();
     }
     if (reports == 2) log_bias();
     // Twelve reports (a minute) are enough to diagnose a scene without flooding the log.
@@ -486,6 +482,74 @@ void note_group(Address group, std::uint32_t kind, bool native, bool dropped) {
 void note_spot_view(FH2Context* context, void*) {
     spot_view = spot_pass(static_cast<std::uint32_t>(context->r9)) ? context->rdx : 0;
     tested_near = -1.0f;
+    if (diagnostics.load()) {
+        __try {
+            tested_kind = load<std::uint32_t>(context->rsi + 0x38) & 7;
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            tested_kind = 7;
+        }
+    }
+}
+
+struct ListStats {
+    std::atomic<std::uint32_t> tests, list_a, list_b, band_a, band_b, skipped, reach_a, reach_b;
+};
+ListStats list_stats[8][2];
+
+void raise(std::atomic<std::uint32_t>& reach, float squared) {
+    const auto metres = static_cast<std::uint32_t>(std::sqrt(squared > 0.0f ? squared : 0.0f));
+    if (metres > reach.load()) reach = metres;
+}
+
+void count_group_lists(FH2Context* context, void*) {
+    if (!diagnostics.load()) return;
+    const auto pass = static_cast<std::uint32_t>(context->rcx);
+    const int view = pass <= 5 ? 0 : spot_pass(pass) ? 1 : -1;
+    if (view < 0) return;
+    __try {
+        auto& stats = list_stats[tested_kind][view];
+        const auto object = context->rdi;
+        const auto sub = static_cast<std::uint32_t>(context->r10);
+        const auto index = pass * 7 + sub;
+        ++stats.tests;
+        if (load<std::int32_t>(object + 0xD8 + index * 4) >= 0) ++stats.list_a;
+        if (load<std::int32_t>(object + 0x438 + index * 4) >= 0) ++stats.list_b;
+        const auto type =
+            load<std::int32_t>(game_base + type_table + (load<std::int32_t>(object + 0x10) + pass * 2) * 4);
+        const auto subcat = load<std::int32_t>(game_base + subcat_table + sub * 4);
+        if (type < 0 || type >= 9 || subcat < 0 || subcat >= 3) {
+            ++stats.skipped;
+            return;
+        }
+        const auto band_a = load<std::int32_t>(object + 0x18 + ((type + 6) * 3 + subcat) * 4);
+        if (band_a >= 0) {
+            ++stats.band_a;
+            raise(stats.reach_a, load<float>(load<Address>(object + 0x48) + band_a * 32 + 0x18));
+        }
+        const auto band_b = load<std::int32_t>(object + 0x398 + 0x28 + (type * 3 + subcat) * 4);
+        if (band_b >= 0) {
+            ++stats.band_b;
+            raise(stats.reach_b, load<float>(load<Address>(object + 0x398 + 0x10) + band_b * 32 + 0x18));
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }
+}
+
+void log_group_lists() {
+    for (std::uint32_t kind = 0; kind < 8; ++kind) {
+        const auto& cam = list_stats[kind][0];
+        const auto& spot = list_stats[kind][1];
+        if (!cam.tests.load() && !spot.tests.load()) continue;
+        char line[320];
+        std::snprintf(line, sizeof(line),
+            "Group lists kind %u (tests/list A/list B/band A/band B/skipped, reach A/B m): camera %u/%u/%u/%u/%u/%u, "
+            "%u/%u | headlight %u/%u/%u/%u/%u/%u, %u/%u",
+            kind, cam.tests.load(), cam.list_a.load(), cam.list_b.load(), cam.band_a.load(), cam.band_b.load(),
+            cam.skipped.load(), cam.reach_a.load(), cam.reach_b.load(), spot.tests.load(), spot.list_a.load(),
+            spot.list_b.load(), spot.band_a.load(), spot.band_b.load(), spot.skipped.load(), spot.reach_a.load(),
+            spot.reach_b.load());
+        api->log(mod, line);
+    }
 }
 
 // Diagnostics: how far (metres from the headlight to the group's bounds) the groups were that
@@ -527,12 +591,14 @@ void dump_band(Address object, std::uint32_t type, std::uint32_t subcat) {
     int length = std::snprintf(line, 320, "Group band: class %d type %u subcat %u", cls, type, subcat);
     for (int set_index = 0; set_index < 2; ++set_index) {
         const auto set = object + (set_index ? 0x398 : 0x18);
-        const auto band = load<std::int32_t>(set + ((type + 6) * 3 + subcat) * 4);
+        // Set B keeps its band indices at +0x28 (type * 3 + subcat) and its records at +0x10.
+        const auto band = set_index ? load<std::int32_t>(set + 0x28 + (type * 3 + subcat) * 4)
+                                    : load<std::int32_t>(set + ((type + 6) * 3 + subcat) * 4);
         if (length > 0 && length < 320) length += std::snprintf(line + length, 320 - length, " | set %c", "AB"[set_index]);
         if (band < 0) continue;
-        const auto rec = load<Address>(set + 0x30) + band * 32;
+        const auto rec = load<Address>(set + (set_index ? 0x10 : 0x30)) + band * 32;
         const auto items = load<Address>(rec);
-        const auto count = (load<Address>(rec + 8) - items) / 0x38;
+        const auto count = set_index ? 0 : (load<Address>(rec + 8) - items) / 0x38;
         if (length > 0 && length < 320) {
             length += std::snprintf(line + length, 320 - length, " %.0f..%.0f m:", std::sqrt(load<float>(rec + 0x1C)),
                 std::sqrt(load<float>(rec + 0x18)));
@@ -566,25 +632,6 @@ void widen_group_range(FH2Context* context, void*) {
     context->xmm[7].f[0] *= shrink;
 }
 
-void scale_object_lod(FH2Context* context, void*) {
-    if (!spot_pass(context->rsi)) return;
-    float scale = 1.0f;
-    __try {
-        scale = load<float>(context->rbx + camera_lod_scale);
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        return;
-    }
-    if (!(scale > 0.0f && scale <= 1.0f)) scale = 1.0f;
-    scale /= group_range * group_range;
-    const float stock = context->xmm[7].f[0];
-    context->xmm[7].f[0] = stock * scale;
-    if (!diagnostics.load()) return;
-    lod_camera_scale = load<float>(context->rbx + camera_lod_scale);
-    ++lod_tests;
-    const float last = static_cast<float>(load<std::uint16_t>(context->r15 + 0xF6));
-    if (stock >= last * last && stock * scale < last * last) ++lod_rescued;
-}
-
 void log_group_range() {
     char line[320];
     int length = std::snprintf(line, sizeof(line),
@@ -592,10 +639,6 @@ void log_group_range() {
     for (int b = 0; b < bucket_count && length > 0 && length < static_cast<int>(sizeof(line)); ++b) {
         length += std::snprintf(line + length, sizeof(line) - length, " %u/%u", reached[b].load(), passed[b].load());
     }
-    api->log(mod, line);
-    std::snprintf(line, sizeof(line),
-        "Headlight object LODs (signs, lamp posts): %u tested, %u kept past their stock range, camera LOD scale %.3f.",
-        lod_tests.load(), lod_rescued.load(), lod_camera_scale.load());
     api->log(mod, line);
     for (int i = 0; i < band_dumps; ++i) {
         if (band_line_ready[i].exchange(false)) api->log(mod, band_lines[i]);
@@ -728,7 +771,6 @@ void apply_world(bool on) {
     toggle(group_hook.load(), on);
     toggle(scale_hook.load(), on);
     toggle(range_hook.load(), on);
-    toggle(lod_hook.load(), on);
     toggle(prop_hook.load(), on && prop_occlusion.load());
     for (const auto& hook : diagnostic_hooks) toggle(hook.load(), on);
 }
@@ -817,9 +859,6 @@ DWORD WINAPI install(LPVOID) {
         "Spot shadows find the headlight views", note_spot_view);
     range_hook = hook_spot_filter(base, range_site, range_code, sizeof(range_code),
         "Spot shadows widen the instanced group range", widen_group_range);
-    lod_hook = hook_spot_filter(base, lod_site, lod_code, sizeof(lod_code),
-        "Spot shadows pick object LODs like the camera", scale_object_lod);
-    if (!lod_hook.load()) api->log(mod, "Signs and lamp posts keep their short headlight shadow range.");
     if (!scale_hook.load() || !range_hook.load()) {
         api->log(mod, "Grouped props keep their short headlight shadow range.");
     }
@@ -835,6 +874,8 @@ DWORD WINAPI install(LPVOID) {
         "Count world shadow instance lists", count_instance_list, diagnostic_hooks[1]);
     hook_diagnostic(base, instance_draw_site, instance_draw_code, sizeof(instance_draw_code),
         "Count drawn world shadow instances", count_instance_draw, diagnostic_hooks[2]);
+    hook_diagnostic(base, lists_site, lists_code, sizeof(lists_code),
+        "Count instanced group lists", count_group_lists, diagnostic_hooks[3]);
     apply_world(enabled.load() && world_occlusion.load());
     return 0;
 }
@@ -856,8 +897,11 @@ void set_mode(int mode) {
         next_report = 0;
         reports = 0;
         for (int b = 0; b < bucket_count; ++b) reached[b] = passed[b] = 0;
-        lod_tests = 0;
-        lod_rescued = 0;
+        for (auto& kind : list_stats) {
+            for (auto& s : kind) {
+                s.tests = s.list_a = s.list_b = s.band_a = s.band_b = s.skipped = s.reach_a = s.reach_b = 0;
+            }
+        }
         diagnostics = true;
     }
     apply_world(mode >= mode_world);
