@@ -99,6 +99,12 @@ constexpr float default_group_range = 1.0f;
 constexpr Address bias_site = 0x1132664;
 constexpr unsigned char bias_code[]{0x4C, 0x8D, 0x8D, 0x10, 0x01, 0x00, 0x00};
 constexpr float default_depth_bias = 0.025f;
+// The spot shadow map array is (re)built at game+0x10F27D0 (rcx = map manager) from 1 << [rcx+0x3D8]
+// (10 = 1024 px, set by the constructor at game+0x10B54EC). Raising the exponent just before it is
+// read makes the game release and recreate its maps at the new size, as it does on a count change.
+constexpr Address map_size_site = 0x10F2807;
+constexpr unsigned char map_size_code[]{0x8B, 0x89, 0xD8, 0x03, 0x00, 0x00};
+constexpr std::uint32_t default_map_shift = 11;
 // Group kinds 2, 3 and 5 lose their sun shadows first at lower quality (game+0x135549D): the
 // small, prop-like groups that only cast in the props mode.
 constexpr bool prop_group(std::uint32_t kind) {
@@ -153,6 +159,8 @@ constexpr std::uint32_t prop_group_kind = 2;
 constexpr float default_prop_group_range = 3.0f;
 float prop_group_range = default_prop_group_range;
 float depth_bias = default_depth_bias;
+std::uint32_t map_shift = default_map_shift;
+std::atomic<bool> map_size_logged{false};
 thread_local Address spot_view;
 thread_local std::uint32_t tested_kind = 7;
 thread_local float tested_near = -1.0f;
@@ -788,6 +796,22 @@ void bias_shadow_depth(FH2Context* context, void*) {
     }
 }
 
+void size_shadow_maps(FH2Context* context, void*) {
+    __try {
+        auto* shift = reinterpret_cast<std::uint32_t*>(context->rcx + 0x3D8);
+        const auto stock = *shift;
+        if (stock < 8 || stock > 13) return;
+        *shift = map_shift;
+        if (!map_size_logged.exchange(true)) {
+            char line[128];
+            std::snprintf(line, sizeof(line), "Headlight shadow maps: %u px (stock %u px).", 1u << map_shift,
+                1u << stock);
+            api->log(mod, line);
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }
+}
+
 void log_bias() {
     char line[160];
     std::snprintf(line, sizeof(line), "Shadow depth bias %.3f: %u maps biased, %u skipped (depth offset %.4f).",
@@ -991,6 +1015,14 @@ DWORD WINAPI install(LPVOID) {
     } else {
         api->log(mod, "Headlight shadow maps keep their stock depth bias: game bytes did not match.");
     }
+    if (map_shift != 10) {
+        if (const auto size = hook_spot_filter(base, map_size_site, map_size_code, sizeof(map_size_code),
+                "Spot shadow map resolution", size_shadow_maps)) {
+            api->enable_hooks(mod, size);
+        } else {
+            api->log(mod, "Headlight shadow maps keep their stock 1024 px size: game bytes did not match.");
+        }
+    }
     hook_diagnostic(base, track_draw_site, track_draw_code, sizeof(track_draw_code),
         "Count world shadow draws", count_track_draw, diagnostic_hooks[0]);
     hook_diagnostic(base, instance_list_site, instance_list_code, sizeof(instance_list_code),
@@ -1137,6 +1169,13 @@ FH2MOD_EXPORT int fh2mod_init(const FH2ModApi* platform) {
         } else {
             const float bias = static_cast<float>(_wtof(text));
             depth_bias = bias >= 0.0f && bias <= 0.2f ? bias : default_depth_bias;
+        }
+        // Only in the ini, read at startup: headlight shadow map size (1024 stock, 2048 or 4096).
+        switch (GetPrivateProfileIntW(L"Shadows", L"ShadowMapSize", 0, ini_path)) {
+        case 1024: map_shift = 10; break;
+        case 2048: map_shift = 11; break;
+        case 4096: map_shift = 12; break;
+        default: WritePrivateProfileStringW(L"Shadows", L"ShadowMapSize", L"2048", ini_path); break;
         }
     }
     set_mode(mode);
