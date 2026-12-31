@@ -110,8 +110,10 @@ constexpr unsigned char map_size_code[]{0x8B, 0x89, 0xD8, 0x03, 0x00, 0x00};
 constexpr std::uint32_t default_map_shift = 11;
 // Group kinds 2, 3 and 5 lose their sun shadows first at lower quality (game+0x135549D): the
 // small, prop-like groups that only cast in the props mode.
+// Kind 1 (procedural placement meshes: chairs, flower pots and other clutter) only gets headlight
+// lists with the main camera band, so it belongs to the props mode as well.
 constexpr bool prop_group(std::uint32_t kind) {
-    return kind == 2 || kind == 3 || kind == 5;
+    return kind == 1 || kind == 2 || kind == 3 || kind == 5;
 }
 // Objects with flag bit 44 (props, signs, smashables) are distance-culled from the camera and
 // dropped from every other pass at game+0x1354379, where al = flags >> 44, r15 = object
@@ -512,17 +514,22 @@ void note_group(Address group, std::uint32_t kind, bool native, bool dropped) {
     }
 }
 
-// The headlight views' frustum planes (view + 0x00, six float4 planes, n.p + w >= 0 inside) also cull
-// every set B instance (game+0x1875B48, lamp posts, signs, chairs). Their near/far pair is the one with
-// opposite normals; the far plane is the one the eye is far inside of. A far plane only a few metres
-// out would explain small props casting only next to the car, so it is logged and pushed out.
+// The headlight views' frustum planes (view + 0x00, six float4 planes, n.p + w <= 0 inside, eye at
+// +0xA0 as stored) cull every set B instance (game+0x1875B48: lamp posts, signs, chairs, pots). The
+// log showed the game builds them as a wedge only about 2 degrees wide around the beam axis, ending at
+// 50 m, so small objects only touched it within a few metres of the lamp. Trees are tested as whole
+// groups and track objects elsewhere, which is why they cast far. In the world modes the four side
+// planes are turned out to a cone of spot_half_angle and the far plane is moved to the prop range.
+// The rebuild is idempotent, so the many cull threads sharing a view all write the same values.
+constexpr float spot_half_angle = 0.96f; // 55 degrees
 struct PlaneNote {
     std::atomic<bool> taken{false};
     float planes[24];
     float eye[3];
 };
 PlaneNote plane_notes[2];
-std::atomic<std::uint32_t> far_extended;
+std::atomic<std::uint32_t> views_widened;
+std::atomic<float> wedge_before{-1.0f};
 std::atomic<float> far_before{-1.0f};
 
 float plane_distance(const float* plane, const float* p) {
@@ -536,38 +543,79 @@ void note_planes(Address view, int slot) {
     std::memcpy(note.eye, reinterpret_cast<const void*>(view + 0xA0), sizeof(note.eye));
 }
 
-void extend_far_plane(Address view) {
+void widen_spot_frustum(Address view) {
     auto* planes = reinterpret_cast<float*>(view);
-    const float* raw = reinterpret_cast<const float*>(view + 0xA0);
+    const float* eye = reinterpret_cast<const float*>(view + 0xA0);
+    // The far plane is the one the eye is deepest inside of; its normal is the beam axis.
+    int far_index = -1;
+    float far_distance = -1.0f;
     for (int i = 0; i < 6; ++i) {
-        for (int j = i + 1; j < 6; ++j) {
-            const float* a = planes + i * 4;
-            const float* b = planes + j * 4;
-            if (a[0] * b[0] + a[1] * b[1] + a[2] * b[2] > -0.95f) continue;
-            // Some views store the eye's z negated; the near plane passes right by the true eye.
-            const float eye_z[3]{raw[0], raw[1], raw[2]};
-            const float eye_nz[3]{raw[0], raw[1], -raw[2]};
-            const bool flip = std::fmin(std::fabs(plane_distance(a, eye_nz)), std::fabs(plane_distance(b, eye_nz))) <
-                std::fmin(std::fabs(plane_distance(a, eye_z)), std::fabs(plane_distance(b, eye_z)));
-            const float* eye = flip ? eye_nz : eye_z;
-            const float da = plane_distance(a, eye);
-            const float db = plane_distance(b, eye);
-            float* far_plane = da > db ? planes + i * 4 : planes + j * 4;
-            const float far_distance = da > db ? da : db;
-            const float length = std::sqrt(far_plane[0] * far_plane[0] + far_plane[1] * far_plane[1] +
-                far_plane[2] * far_plane[2]);
-            if (length < 1e-4f) return;
-            const float metres = far_distance / length;
-            const float target = prop_distance > 150.0f ? prop_distance : 150.0f;
-            if (metres <= 0.0f || metres >= target) return;
-            far_before = metres;
-            far_plane[3] += (target - metres) * length;
-            ++far_extended;
-            return;
+        const float* p = planes + i * 4;
+        const float length = std::sqrt(p[0] * p[0] + p[1] * p[1] + p[2] * p[2]);
+        if (length < 1e-4f) return;
+        const float d = -plane_distance(p, eye) / length;
+        if (d > far_distance) {
+            far_distance = d;
+            far_index = i;
         }
     }
+    if (far_index < 0 || far_distance < 1.0f) return;
+    float* far_plane = planes + far_index * 4;
+    const float far_length =
+        std::sqrt(far_plane[0] * far_plane[0] + far_plane[1] * far_plane[1] + far_plane[2] * far_plane[2]);
+    const float f[3]{far_plane[0] / far_length, far_plane[1] / far_length, far_plane[2] / far_length};
+    const float c = std::cos(spot_half_angle);
+    const float s = std::sin(spot_half_angle);
+    float tightest = 2.0f;
+    float sides[4][4];
+    int count = 0;
+    for (int i = 0; i < 6; ++i) {
+        if (i == far_index) continue;
+        const float* p = planes + i * 4;
+        const float length = std::sqrt(p[0] * p[0] + p[1] * p[1] + p[2] * p[2]);
+        const float along = (p[0] * f[0] + p[1] * f[1] + p[2] * f[2]) / length;
+        if (along < -0.99f) continue; // the near plane
+        if (count == 4) return;
+        // The plane's outward direction across the beam, and its current half angle.
+        float u[3]{p[0] / length - along * f[0], p[1] / length - along * f[1], p[2] / length - along * f[2]};
+        const float u_length = std::sqrt(u[0] * u[0] + u[1] * u[1] + u[2] * u[2]);
+        if (u_length < 1e-3f) return;
+        for (auto& x : u) x /= u_length;
+        tightest = std::fmin(tightest, -along);
+        auto* side = sides[count];
+        side[0] = u[0] * c - f[0] * s;
+        side[1] = u[1] * c - f[1] * s;
+        side[2] = u[2] * c - f[2] * s;
+        side[3] = -(side[0] * eye[0] + side[1] * eye[1] + side[2] * eye[2]);
+        ++count;
+    }
+    if (count != 4) return;
+    const float target = prop_distance > 150.0f ? prop_distance : 150.0f;
+    const bool narrow = tightest < s - 0.01f;
+    const bool short_far = far_distance < target - 0.5f;
+    if (!narrow && !short_far) return;
+    if (diagnostics.load()) {
+        wedge_before = std::asin(std::fmin(tightest, 1.0f)) * 57.2958f;
+        far_before = far_distance;
+        ++views_widened;
+    }
+    if (narrow) {
+        int k = 0;
+        for (int i = 0; i < 6; ++i) {
+            if (i == far_index) continue;
+            float* p = planes + i * 4;
+            const float length = std::sqrt(p[0] * p[0] + p[1] * p[1] + p[2] * p[2]);
+            if ((p[0] * f[0] + p[1] * f[1] + p[2] * f[2]) / length < -0.99f) continue;
+            std::memcpy(p, sides[k++], sizeof(sides[0]));
+        }
+    }
+    if (short_far) {
+        far_plane[0] = f[0];
+        far_plane[1] = f[1];
+        far_plane[2] = f[2];
+        far_plane[3] = -(f[0] * eye[0] + f[1] * eye[1] + f[2] * eye[2]) - target;
+    }
 }
-
 void log_planes() {
     static const char* const names[2]{"camera", "headlight"};
     for (int slot = 0; slot < 2; ++slot) {
@@ -587,8 +635,9 @@ void log_planes() {
         note.taken = false;
     }
     char line[160];
-    std::snprintf(line, sizeof(line), "Headlight far planes pushed out: %u (last one was %.1f m)", far_extended.load(),
-        far_before.load());
+    std::snprintf(line, sizeof(line),
+        "Headlight culling cones widened: %u (last one was %.1f deg half angle, far plane %.1f m)",
+        views_widened.load(), wedge_before.load(), far_before.load());
     api->log(mod, line);
 }
 
@@ -601,7 +650,7 @@ void note_spot_view(FH2Context* context, void*) {
     __try {
         tested_kind = load<std::uint32_t>(context->rsi + 0x38) & 7;
         if (diagnostics.load() && (spot_view || pass == camera_pass)) note_planes(context->rdx, spot_view ? 1 : 0);
-        if (spot_view && world_occlusion.load()) extend_far_plane(spot_view);
+        if (spot_view && world_occlusion.load()) widen_spot_frustum(spot_view);
     } __except (EXCEPTION_EXECUTE_HANDLER) {
     }
 }
