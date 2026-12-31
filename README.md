@@ -1,73 +1,187 @@
-# FH2 Realistic Vehicle Lights
+# FH2 RealisticVehicleLights
 
-An experimental Forza Horizon 2 mod for the 24 November 2015 Xbox One build running in Azimuth. It uses FH2's own two lamp projectors and world lighting, not a screen overlay or a stack of spotlights. The asymmetric mask is ECE-inspired for right-hand traffic, not a certified photometric profile.
+![RealisticVehicleLights for Forza Horizon 2](assets/RealisticVehicleLights.png)
 
-## What changed in the lighting pipeline
-- The mod is global and leaves every car file alone. 353 of the 354 stock cars point all four headlamp spots (two near lamps, two far lamps on controllers 13/17) at the same two shared projector textures, `Cars/_library/Textures/headlight_projections/swatches/headlight_beam_projection_xenon_b_{l,r}_<guid>.swatchbin`. Since v0.7.1 both textures are embedded in the DLL and registered at startup through the platform's file API. The mod replaces only those two textures through `Mount\mediaoverride`, so stock cones (55-99 degrees), ranges (15-120 m), intensities, colors, attenuation profiles and `Lights.bin` transforms stay exactly as each car defines them. Modded cars that reference the stock projectors follow the same beam; a car pack with its own projector keeps it.
-- The stock projector is a near-white disc with a soft top edge at about v = +0.22 (row ~200 of 512). The replacement keeps that aim and reach. It sets its sharp, flat left cutoff lower, at v = +0.165: +0.20 was too high in game and +0.14 slightly too low. It adds a 15-degree kick-up on the right (up to +0.08), a hotspot just below the cutoff, a broad fill, a foreground that falls to about half, softer lateral edges, minimal leakage above the cutoff and a 1-texel blue/red fringe at the cutoff. Both lamps project the same pattern, so the two beams overlap into one asymmetric distribution. The first prototype replaced the stock cone, penumbra and profile and placed its cutoff much lower, which is why the beam only lit the ground just ahead of the car.
-- `vehicle_lights.py build` encodes the mask directly: BC7 sRGB through `etcpak`, all ten mips, written in the stock projectors' Xbox One tiling (2D macro tiles with an XOR pipe/bank swizzle for mips 0-1, 1D 8x8 micro tiles for the rest) with the stock header and GUIDs. The tiling was derived from the stock files and matches them block for block.
-- The renderer still samples the mask on actual geometry. Stock range, vehicle-specific color and activation are retained for the headlights; attenuation uses native profile 5. Road materials, depth, camera, tone mapping and exposure remain the game's responsibility. This mod does not add custom retroreflective materials.
-- FH2 can render a separate shadow map per spot, but free roam normally skips the spotlight shadow pass and car presets don't request one. The optional DLL enables the native setup and draw gates and, at runtime, sets shadow type 2 (`preset+0x70`) on any active spot whose projected texture (`preset+0x78`, a `std::string`) contains `headlight`. Every car with a headlight projector therefore casts headlight shadows without editing its `LightPresets.bin`. It adds no maps beyond FH2's four nearest slots and leaves the native 1,024-pixel resolution alone.
-- Each of the four shadow slots has caster bytes that become a draw mask (`game+0x11325A0`). The stock slot builds only the car bit, so only cars reached the map. In **Cars and world** mode, the DLL also sets the world bit (`slot+0xC8`, mask bit 2). That bit makes the slot draw `TrackPresentation11` (`[[scene+8]+0x38]` vtable `+0x318`, `game+0x13A6A40`), which covers road surface, terrain, buildings, trees, walls and barriers. The engine's cull job already registers every queued slot as its own view (pass `13 + slot`, `game+0x135BF30`) and frustum-culls track objects into per-pass lists sized for 22 passes. So the world is drawn culled into the same depth map as the cars, not brute-forced. The bit is written just before the spot loop each frame while the feature is on, and cleared back to the stock mask when it's switched off.
-- The world bit alone wasn't enough in game: cars blocked the beams but pillars and buildings didn't. The cull filter (`game+0x13541B0`) drops objects flagged bit 8 at `obj+0xB8` from every view except passes 6..12, the sun-shadow cascades. Bit 8 appears to mark the world's cascade-only shadow proxies, so world geometry never reached the spot passes. In that mode a byte patch widens that range to 6..16 so the headlight passes 13..16 take the same proxies as the sun. Switching the option off restores the original byte.
-- That byte patch alone still didn't make pillars block light in game. The track shadow draw renders the terrain heightfield (`game+0x13A11B0`) only for passes 10..12 (`game+0x13A6BCB`), so **Cars and world** also widens that test to 10..16. For the next test the DLL logs a summary every 5 s for one minute in that mode: how often the track draw ran per pass, whether the terrain switch was set, and how many world instances were listed and drawn. Those counts show where world geometry still drops out of passes 13..16.
-- The root cause was timing. The camera cull (`game+0x1335FC5`, `0x1336066`, `0x133611C`, `0x13361D2`) registers a headlight slot as pass `13 + slot`, with its frustum and world instance lists, only while the slot's queued byte (`slot+0xB0`) is set. The shadow draw clears that byte after rendering, and the headlights queue again after the cull. The cull therefore sees no headlight slots and builds no world lists. Cars still cast shadows because they're drawn without those lists. In the world modes the four tests read the slot's world caster byte (`slot+0xC8`) instead. The DLL sets that byte only for the slots queued in the frame just drawn, so the cull registers the headlights with one frame of latency. Buildings and pillars blocked light in game after this fix.
-- Trees still didn't. Trees, rocks, lamp posts, signs and intact props aren't track objects but instanced groups, culled per pass and sub-list by their own virtual test (`game+0x1875220`). Each pass picks a cull type from a table (`game+0x2F59DE0`, two object classes per pass). The headlight passes 13..16 use type 7, for which the assets carry no distance band. The cull therefore emptied the group's instance list for those passes (`obj+0xD8+(pass*7+sub)*4`, drawn by `game+0x1870CD0`) and rejected it every time; the log showed 0 native acceptances out of millions. Borrowing the camera's LOD byte (v0.4) only marked an empty list as drawn. The same table decides at load which passes get an instance list (`game+0x18664A7`). So at startup, in every mode, the DLL patches passes 13..16. Each band is a list of LOD items with distance windows. v0.5 used type 4, the sun near-cascade band, but it only holds the near LODs, so trees, lamps and signs lost their shadows a short way from the car whatever the range setting. v0.6 to v0.6.9 used type 1 for both classes, assumed to be the camera band. It is the reflection band: the frame's view list (`game+0x135BE94`) starts with a few of passes 0..5 taken round-robin from {0,4,2,1,3,5}, the reflection cube faces, which keep small props only a few metres out. That explains lamp posts and signs casting only within 4-5 m while trees and fences reached far. Since v0.6.10 both classes use type 2, the band of pass 18, the main camera: a group gets the same LOD the camera draws at that distance, so it casts as far as it is drawn. v0.6.10 made chairs, flower pots and bus stops cast, but they, lamp posts and signs still cast only within about 4 m. Those are set B instances, which unlike trees (set A) are each tested against the view's six frustum planes (`game+0x1875B48`, planes at view `+0x00`). The v0.6.11 log showed the game builds those planes as a wedge only about 2 degrees wide around the beam axis, ending at 50 m, so small objects only touched it within a few metres of the lamp. Since v0.6.12, in the world modes, the four side planes are turned out to a 55 degree half-angle cone and the far plane is moved to `PropShadowDistance` (at least 150 m) before the group culls. The log shows the camera and headlight planes and the wedge angle and far distance before the change. Kind 1 groups (procedural placement meshes: chairs, flower pots and other clutter) now only cast in the props mode, like kinds 2, 3 and 5. Class 1 objects (which never cast sun shadows) only cast in the props mode, within `PropShadowDistance`. `GroupCullBand` in the ini (read at startup) picks the band: 2 main camera (default), 1 reflections (v0.6-v0.6.9), 0 pass 17, 4 the v0.5 culling (sun near-cascade band, class 1 never casts); to match v0.5 fully, also set `GroupShadowRange=3.0`, its old default. Groups loaded before the DLL patched the table cast once they stream in again. The passes are only culled in the world modes, so the patch costs nothing in Off or Cars only.
-- Props, signs and smashables carry flag bit 44. The game culls them by distance from the camera and drops them from every shadow pass (`game+0x1354379`). **Cars, world and props** lets them into passes 13..16 within `PropShadowDistance` metres of the headlight (default 100, ini only). The distance is measured from the pass eye the same way the game measures the camera distance. In game this only caught props after they were smashed, so intact ones are instanced groups too. Groups of kinds 2, 3 and 5 (`group+0x38`) lose their sun shadows first at lower quality, so they're treated as props: an instruction hook at `game+0x135582B` drops them from the headlight passes outside this mode and beyond `PropShadowDistance`.
-- The group cull passes a distance scale (`game+0x135581A`, 1.0 for every shadow pass), but each instance flagged at `+0x28` (most trees and props) is checked against its LOD limit without it, so scaling it did nothing in game. An instruction hook inside the cull (`game+0x1875370`, only for headlight views) divides the squared distances from the lamp to the group by `GroupShadowRange`Ãƒâ€šÃ‚Â² (ini only, 0.5-8, default 1.0) before the instance culls. Kind 2 groups (lamp posts and signs) use `PropGroupShadowRange` instead (ini only, 0.5-8, default 3.0): their band ends at 50 m in the game data, so they lost their shadows twice as close as trees (100 m). With the camera band, 1.0 matches the camera's LODs; higher values draw finer LODs into the shadow maps. In v0.5 this had no visible effect because the sun band had no far LODs to pick.
-- Lit trunks and ground showed striped self-shadowing (acne): the headlight maps had too little depth bias for world geometry at grazing angles. Each map is drawn with the frame's own copy of the slot's projection (`rbp+0x110` at `game+0x1132664`), while lighting reads the slot itself. The DLL scales that copy's depth offset term, so casters are stored `ShadowDepthBias` further away than they are (ini only, 0-0.2, default 0.025, i.e. 2.5 % of the distance from the lamp: 25 cm at 10 m).
-- **Off** removes only the shadows. A spot keeps the shadow type it was created with, so a lamp left at type 2 without a map isn't lit at all; restoring the preset's stock type still left the beams dark. In Off, the presets the DLL raised earlier keep their maps, and the DLL clears all four caster bytes of each slot (`slot+0xC8..0xCB`, saved and restored when shadows come back). The maps are drawn empty, so the beams stay lit with no shadows. No new presets are raised while Off.
-- Halogen headlamps are dimmed at runtime. A headlight preset whose colour is warm (blue below 0.8 x red, like the stock 1.0/0.8/0.6, 1.0/0.7/0.4 and 1.0/0.5/0.3 lamps) has its power (`preset+0x64`) scaled by **Halogen headlight brightness** (default 0.75). Bluish xenon and LED presets are untouched. The stock power is remembered per preset, so the scale is applied once and a slider change takes effect live. A colour set by PimpMyBulbs at preset level is used for the halogen/xenon test.
-- Each such headlight gets its own map from its own position and orientation. The left and right lamps therefore occlude independently and their shadows overlap naturally. The maps follow body pitch, steering and suspension because they use the lamp's live transform. Traffic, parked and player cars are drawn every frame through the existing car bit, so moving cars update continuously.
+**More natural headlight beams. Shadows from cars, scenery and roadside objects. One DLL to install.**
 
-### What is not verified or implemented
+RealisticVehicleLights improves nighttime driving in Forza Horizon 2 running through Azimuth. It combines a European-style asymmetric headlight pattern with optional headlight shadows, using the game's own lighting system rather than a screen-space overlay.
 
-The mask shape, car data and DLL build have offline checks. The world-caster path was traced in the shipped executable, covering the flag bytes, mask bits, the draw dispatch and the per-pass cull registration. Confirmed in game: car shadows, the beam shape, and buildings and pillars blocking light. Also confirmed: the empty-map Off mode, grouped lamps and signs casting near the car, and trees casting after the cull type patch. Also confirmed: `ShadowDepthBias` removing the striped self-shadowing, and trees and fences casting at range with the camera band (v0.6). Lamp posts and road signs still only cast up close. The v0.6.2 log showed why: kinds 1 and 5 have no instance lists in any pass, camera included, and kind 2's only band and LOD window end at 50 m, so v0.6.3 widens kind 2 separately. It changed nothing in game, so intact lamps and signs are not kind 2 groups either; they cast far only once knocked loose. v0.6.4 logs the single track objects per distance: how many reach the spot flag test (`game+0x135439D`), lack the spot flag, reach the LOD test (`game+0x135455F`) and lie beyond their last LOD. That log showed they reach the headlight filter at every distance with the spot flag set. The cause is the LOD pick: camera passes draw an ordinary object with any mesh it has up to its last LOD distance, but every shadow pass picks LOD 0..3 by distance (`game+0x1139200`) and culls the object when it has no mesh for that LOD (flag bits 50..53). Lamp posts and signs carry only near meshes, so they dropped out of the headlight maps past their first LOD distance. Knocked-loose props take another path. Since v0.6.5 a hook after the pick (`game+0x135464F`, headlight passes in the world modes only) draws such an object with the nearest LOD mesh it has, within `PropShadowDistance`. The v0.6.5 log showed no headlight-pass object is ever culled for a missing LOD mesh (0 rescued), so that hook was removed in v0.6.7. v0.6.6 tried the map resolution instead: `ShadowMapSize` (ini only, read at startup: 1024 stock, 2048 default, 4096) raises the size exponent the game reads when it builds the map array (`game+0x10F2807`, map manager `+0x3D8`); the game then releases and recreates its maps itself. 2048 uses about 64 MB of VRAM for the four maps and 4096 about 256 MB; drawing cost grows with the pixel count. It changed nothing for lamps and signs, which still cast only within 4-5 m of the car. Nor did a wider small-object size cull after the LOD pick (v0.6.7-0.6.8, `game+0x133ADC0`): the log showed that test is switched off for the headlight entries (limit -1), so it was removed. v0.6.9 assumed the filter at `game+0x135421E` was the cause: objects with flag bit 41 or 43 are dropped from every pass except passes 0..5 (with prop bit 44) and passes 20/21, which draw the cached static sun shadows. The log showed those objects are distant (over 200 m) cached sun casters, not the lamps, so it changed nothing. Since v0.6.9, in the props mode only, a hook right after that flags load (`game+0x1354222`) clears bits 41/43 in the register copy for headlight passes when the object is within `PropShadowDistance`, so it continues through the ordinary headlight filters (the camera and sun passes still see the stored flags). The log gets a line with how many such objects the headlight passes saw and kept by distance. v0.6.1 gave the headlight passes the camera's LOD scale for single LOD'd objects (`game+0x135455F`), but the log showed the camera scale is 1.0 as well, so it changed nothing and was removed. Not yet tested in game: class 1 props and intact bollards. The group kinds treated as props were inferred from the code. Each time a world mode is chosen (at start or from the menu), the log gets a minute of 5 s lines that count groups drawn and dropped per pass. It also gets two lines that list each group vtable and kind with seen/native/dropped counts and how far its band reaches in metres, one line with how many shadow maps were depth-biased, one line counting group culls by distance from the lamp (reached/passed), one line per group kind comparing its instance lists and bands (set A/B) in the camera and headlight passes, a few lines with the LOD windows of the band in use, and four lines comparing track objects (props and others) in the camera and headlight passes by distance, plus the size cull line.
+## Features
 
-Free-roam car paint does not sample spot shadow maps, so a car is shadowed on the road and world behind it but does not darken another car's body. Glass is drawn like the rest of the body, so windows block light. The penumbra comes from FH2's native map filtering, not from a lamp-size-dependent soft shadow. With more than four competing shadow-enabled lights, FH2 keeps the nearest four, so another car's lamps can take a slot. World occlusion draws extra geometry into up to four 1,024-pixel maps per frame; turn it off if frametime matters more.
+### European-style headlight beams
 
-## Build and install
-### Players: single-DLL installation
+- A sharper upper cutoff, lower on the left to reduce light toward oncoming traffic.
+- A raised right-hand side to illuminate the roadside, inspired by European headlights for **right-hand traffic**.
+- A brighter main illumination area with softer foreground and peripheral light, instead of a uniformly bright circular spotlight.
+- Separate left and right lamps whose projected patterns overlap naturally.
+- Illumination projected onto actual road and world geometry, following the vehicle's lamp positions and movement.
 
-Requires Windows x64, Azimuth, FH2 Mod Platform 2.8.0 or newer, and the supported 24 November 2015 Xbox One game build. Copy **only `FH2RealisticVehicleLights.dll`** into Azimuth's `fh2-mods` directory and start the game. No Python, compiler, separate textures or supplied INI are needed. The DLL installs its two embedded beam textures into `Mount\mediaoverride` before the game loads them, including when native shadows are disabled. Settings are created next to the DLL.
+The mod changes the shared beam textures, not every car's lighting configuration. Vehicle-specific colors, activation, positioning and stock beam ranges remain intact. The replacement covers **353 of the 354 stock cars**; custom cars using these shared projectors benefit too. Cars with their own projector textures keep their existing beam shape.
 
-The platform rejects a path already claimed by another loaded mod and backs up manually installed overrides as `.bak` before replacing them. Installation failures are logged and prevent this mod's native lighting hooks from being installed. Removing the DLL lets the platform clean up its registered textures on the next startup; manually backed-up overrides are not automatically restored. No stock game files are edited.
+This is an **ECE-inspired visual effect**, not a certified headlight simulation. It does not add new road materials or artificially extend every car's headlight distance.
 
-### Developers
+### Optional headlight shadows
 
-The generated projectors in `assets` are included in the DLL resources, so building needs no Python dependency. To regenerate or preview the beam with Python 3 and `pip install etcpak`:
-   ```powershell
-   python vehicle_lights.py build out\build
+Cars and environmental objects can block the headlights and cast shadows onto the road and world behind them. Choose how much scenery participates:
+
+| Headlight shadows mode | What casts shadows |
+| --- | --- |
+| **Off** | No shadows from this mod; the improved beam textures remain. |
+| **Cars only** | Player cars, traffic and parked cars. This is the default. |
+| **Cars and world** | Cars plus world geometry, buildings, terrain, trees and fences/barriers. |
+| **Cars, world and props** | Adds roadside and destructible details such as lamp posts, road signs, chairs and flower pots. Most demanding mode. |
+
+Trees, fences and most roadside objects now cast at useful distances. **Some specific signs still do not cast correctly**; object coverage depends on the game's meshes and rendering paths.
+
+### Adjustable halogen brightness
+
+The **Halogen headlight brightness** slider reduces the intensity of warm-colored headlamps. Its default is **75%**, adjustable from **30% to 100%**.
+
+Bluish xenon and LED lamps are left unchanged. Detection is based on the lamp preset's color, so another mod that changes that color can also change which lamps are treated as halogen.
+
+### Single-DLL installation
+
+Both beam textures are baked into the DLL. At startup, the mod registers them with FH2 Mod Platform, which installs them into `Mount\mediaoverride`.
+
+**You do not need separate textures, Python, build tools or a preconfigured INI. No stock game files are edited.**
+
+## Requirements
+
+- Windows x64 and **Azimuth**.
+- Forza Horizon 2's **24 November 2015 Xbox One build** supported by Azimuth.
+- [FH2 Mod Platform](https://github.com/Trinculo54/FH2-Mod-Platform) **2.8.0 or newer**.
+
+This is an Azimuth mod, not a mod for the Xbox 360 version or a console installation.
+
+## Installation
+
+1. Close the game.
+2. Obtain `FH2RealisticVehicleLights.dll` from the mod's distributed build.
+3. Copy it into the **`fh2-mods` folder beside Azimuth**, replacing an older copy if present:
+
+   ```text
+   azimuth\
+     fh2-mods\
+       FH2RealisticVehicleLights.dll
    ```
-   Copy the generated left and right projectors to `assets/headlight_l.swatchbin` and `assets/headlight_r.swatchbin`, respectively, then rebuild the DLL. `python vehicle_lights.py preview out\low-beam.png` writes the mask as a PNG for inspection.
 
-Build the DLL with x64 LLVM-MinGW and the [FH2 Mod Platform headers](https://github.com/Trinculo54/FH2-Mod-Platform):
-   ```powershell
-   cmake -S . -B build -G Ninja -DCMAKE_CXX_COMPILER=clang++ -DFH2_PLATFORM_INCLUDE_DIR='<platform-include>'
-   cmake --build build
-   ```
-   For embedded-resource installation tests, configure with `-DRVL_BUILD_TESTS=ON`, build, then run `ctest --test-dir build --output-on-failure`. Beam shape tests run with `python -m unittest discover -s tests`.
-   Install the DLL into Azimuth's `fh2-mods` directory. Under Mods, set **Headlight shadows** to Off, Cars only, Cars and world, or Cars, world and props. **Native headlight shadows** (`NativeShadows`, needs a game restart) set to Off installs none of the shadow hooks or byte patches, leaving the stock spot shadow pipeline free for another shadow mod such as RT shadows; the beams and halogen dimming keep working and the mode row is hidden. The platform checks GitHub releases of `suderek22/FH2-RealisticVehicleLights` for updates. Values are saved in `FH2RealisticVehicleLights.ini` next to the DLL. `PropShadowDistance` (10-1000 m), `GroupShadowRange` and `PropGroupShadowRange` (0.5-8), `GroupCullBand` (2, 1, 0 or 4, read at startup; the old `GroupCullType` key is removed), `ShadowDepthBias` (0-0.2) and `ShadowMapSize` (1024, 2048 or 4096, read at startup) can only be set in the ini:
-   ```ini
-   [Shadows]
-   NativeShadows=1
-   Mode=2
-   PropShadowDistance=100
-   GroupShadowRange=1.0
-   PropGroupShadowRange=3.0
-   GroupCullBand=2
-   ShadowDepthBias=0.025
-   ShadowMapSize=2048
-   [Beams]
-   HalogenIntensity=0.75
-   ```
-   If the supported game's instructions fail the byte check, the platform refuses either hook, or the shadow generator's vtable doesn't match, both features stay inactive. The log reports when the first headlight projector is switched to shadow maps.
-## Compatibility and gameplay checks
+4. Start the game through Azimuth.
+5. Open the **Mods** menu and find **FH2 Realistic Vehicle Lights**.
+6. Select your preferred **Headlight shadows** mode. For the fullest effect, choose **Cars, world and props**.
 
-BetterBlinkers adds projections for turn and reverse lamps; this mod doesn't change those controllers. Its beams are cloned from a headlamp preset and so inherit the headlight projector. Spots with a range under 5 m are therefore never given shadow maps, which leaves the four slots to the real headlamps. Because they use the same texture, their projected shape also follows the new mask; check that indicators still read clearly. PimpMyBulbs changes RGB and lens/glow parameters, which this mod leaves alone. The shadow DLL doesn't hook the color upload or indicator update sites. Compatibility was checked against their code, not in a combined gameplay session.
+Settings are saved in `FH2RealisticVehicleLights.ini` next to the DLL. Existing settings are retained when upgrading.
 
-Before wider testing, aim both lamps at a wall about 25 m away and check that the step rises on the driver's right and the cutoff is above the hotspot. Compare dark road coverage, signs, lane markings and foreground exposure in the cockpit and chase cameras. Check a pop-up-lamp car, traffic moving across both beams, separate high beams, brakes, turn signals and a tinted car with both companion mods active. Test shadows and world occlusion on and off in the same scene and measure frametime. Check a traffic car crossing the beam, and a wall or tree line beside the road with nothing lit behind it. Also check which map slots are lost in dense traffic.
+The platform protects paths already claimed by another loaded mod. If you previously installed these projector textures manually, it keeps a `.bak` copy before replacing them. Installation failures and conflicts are reported in the platform logs.
 
-Run the offline checks with `python -m unittest discover -s tests -v`.
+The mod also enables the platform's GitHub release update check. Update notices depend on newer releases being published.
 
-FH2 engine reference: Trinculo54's [Cars](https://fh2mods.com/developers/docs/guide/14-cars) and [Rendering, Lights and Post-processing](https://fh2mods.com/developers/docs/guide/17-rendering) chapters.
+## Settings and other shadow mods
+
+Most settings are available directly in the Mods menu:
+
+| Setting | Purpose | Restart required? |
+| --- | --- | --- |
+| **Native headlight shadows** | Controls whether this mod installs its native shadow hooks and patches. | **Yes** |
+| **Headlight shadows** | Selects one of the four casting modes above. Hidden when native shadows are disabled. | No |
+| **Halogen headlight brightness** | Adjusts warm headlamp intensity. | No |
+
+### Using an RT shadow mod
+
+Set **Native headlight shadows** to **Off**, then **restart the game**. Alternatively, set `NativeShadows=0` in the INI before starting.
+
+This stops RealisticVehicleLights from installing its shadow hooks and patches, leaving that part of the lighting pipeline to the other mod. The improved beam textures and halogen brightness adjustment remain active.
+
+**This is different from choosing Headlight shadows > Off:** that mode only disables visible shadow casting while this mod's native shadow implementation stays installed.
+
+Halogen dimming still uses one setup hook, without changing shadow types. A mod hooking that exact location may still conflict; disabling native shadows is not a guarantee of compatibility with every RT implementation.
+
+### Advanced INI settings
+
+Close the game before editing the INI. This example shows the current defaults:
+
+```ini
+[Shadows]
+NativeShadows=1
+Mode=1
+PropShadowDistance=100
+GroupShadowRange=1.0
+PropGroupShadowRange=3.0
+GroupCullBand=2
+ShadowDepthBias=0.025
+ShadowMapSize=2048
+
+[Beams]
+HalogenIntensity=0.75
+```
+
+| Key | Meaning |
+| --- | --- |
+| `NativeShadows` | `1` enables this mod's native shadow implementation; `0` leaves it disabled. Requires restart. |
+| `Mode` | `0` Off, `1` Cars only, `2` Cars and world, `3` Cars, world and props. |
+| `PropShadowDistance` | Distance limit for eligible props, in meters: **10-1000**, default **100**. Does not extend the visible headlight beam. |
+| `GroupShadowRange` | Grouped-object shadow LOD distance scale: **0.5-8**, default **1.0**. Larger values can increase rendering cost. |
+| `PropGroupShadowRange` | Separate scale for kind-2 groups: **0.5-8**, default **3.0**. Not a universal lamp-post or sign distance control. |
+| `GroupCullBand` | Object LOD band: **2** is the main-camera band and recommended default. **1**, **0** and **4** are legacy diagnostic alternatives. Requires restart. |
+| `ShadowDepthBias` | Helps suppress striped self-shadowing: **0-0.2**, default **0.025**. Too much can detach shadows from their objects. |
+| `ShadowMapSize` | Shadow resolution: **1024**, **2048** or **4096**. Default **2048**. Higher values use more VRAM and GPU time. Requires restart. |
+| `HalogenIntensity` | Warm headlamp brightness multiplier: **0.3-1.0**, default **0.75**. |
+
+## Compatibility and limitations
+
+- **BetterBlinkers:** this mod does not change indicator controllers. However, indicator projections that reuse a headlight texture inherit the new beam shape.
+- **PimpMyBulbs:** lamp color and lens/glow controls are not replaced. Its color changes can affect halogen detection.
+- Compatibility with those mods was checked against their code; combined gameplay testing is still recommended.
+- This mod uses **native shadow maps, not ray tracing**. The game supports up to **four nearest shadow-enabled spotlights**, so dense traffic can compete for those slots.
+- Headlight shadows appear on the road and world, but free-roam car paint does not receive these spot shadows. Vehicle glass also blocks light in this rendering path.
+- Shadow softness comes from the game's filtering, not a physically simulated lamp size.
+- More casters and larger shadow maps can lower performance, particularly in busy areas. Try **Cars only** or a lower `ShadowMapSize` if needed.
+- The single-DLL resource build and offline tests pass; startup extraction and mod combinations still need gameplay verification.
+
+## Troubleshooting
+
+**The mod does not appear in the Mods menu:** check that the DLL is in Azimuth's `fh2-mods` folder, FH2 Mod Platform is installed and up to date, and the game build is supported.
+
+**Beams still look stock:** check `fh2-mods\platform-logs` for a texture installation failure or another mod claiming the same projector files. Successful installation logs: `Both embedded European headlight beams are installed through mediaoverride.`
+
+**Shadows are missing:** enable Native headlight shadows, restart, and choose a casting mode other than Off. Use Cars, world and props for roadside clutter. Some individual signs remain unsupported.
+
+**Striped shadows:** start with `ShadowDepthBias=0.025`. Avoid large increases unless necessary.
+
+**Lower FPS:** reduce the casting mode or shadow resolution before increasing distance settings.
+
+## Uninstall
+
+Close the game and remove `FH2RealisticVehicleLights.dll`. You can also remove its INI if you no longer want the saved settings.
+
+On the next startup, FH2 Mod Platform cleans up this mod's registered texture overrides. Manually backed-up `.bak` files are **not automatically restored**; restore them yourself if you want those older overrides back.
+
+## Building from source
+
+Players can skip this section. Developers need Windows x64, x64 LLVM-MinGW Clang, CMake, Ninja and the platform headers:
+
+```powershell
+cmake -S . -B build -G Ninja -DCMAKE_CXX_COMPILER=clang++ -DFH2_PLATFORM_INCLUDE_DIR='<platform-include>'
+cmake --build build
+```
+
+The generated beam textures in `assets` are included as DLL resources; a normal build does not need Python.
+
+To regenerate them, install Python 3 and `etcpak`, then write to a **new output directory**:
+
+```powershell
+pip install etcpak
+python vehicle_lights.py build out\regenerated
+```
+
+Copy the generated left and right projectors into `assets/headlight_l.swatchbin` and `assets/headlight_r.swatchbin`, respectively, then rebuild. `python vehicle_lights.py preview out\low-beam.png` produces a preview.
+
+Tests:
+
+```powershell
+cmake -S . -B build -DRVL_BUILD_TESTS=ON
+cmake --build build
+ctest --test-dir build --output-on-failure
+python -m unittest discover -s tests
+```
+
+Engine references: [Cars](https://fh2mods.com/developers/docs/guide/14-cars) and [Rendering, Lights and Post-processing](https://fh2mods.com/developers/docs/guide/17-rendering).
