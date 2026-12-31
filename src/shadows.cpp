@@ -71,11 +71,14 @@ constexpr Address type_table = 0x2F59DE0;
 constexpr Address type_site = type_table + first_spot_pass * 8;
 constexpr unsigned char type_code[]{
     7, 0, 0, 0, 9, 0, 0, 0, 7, 0, 0, 0, 9, 0, 0, 0, 7, 0, 0, 0, 9, 0, 0, 0, 7, 0, 0, 0, 9, 0, 0, 0};
-// GroupCullType=1 (default) gives the headlight passes the camera band for both classes: the same
-// LOD items the camera draws at each distance, so a group keeps a caster as far as it is drawn.
-// GroupCullType=4 is the 0.5 culling (sun near-cascade band, class 1 never casts).
-constexpr int camera_cull_type = 1;
+// The frame's view list (game+0x135BE94) starts with a few of passes 0..5 taken round-robin from
+// {0,4,2,1,3,5}: the reflection cube faces (type 1), which keep small props only a few metres out.
+// Pass 18 is the main camera (type 2 for both classes). GroupCullBand picks the band the headlight
+// passes borrow: 2 = main camera (default), 1 = reflections, 0 = pass 17, 4 = sun near cascade.
+constexpr int camera_cull_type = 2;
+constexpr int reflection_cull_type = 1;
 constexpr int sun_cull_type = 4;
+constexpr std::uint32_t camera_pass = 18;
 int group_cull_type = camera_cull_type;
 // The test's LOD byte is stored at group + 0x5C + pass * 7 + sub (rsi = group, r13 = pass,
 // al = result, [rdi+0xA0] = cull context, views at context + 0x560, 0xC0 each, eye at +0xA0).
@@ -531,7 +534,7 @@ void raise(std::atomic<std::uint32_t>& reach, float squared) {
 void count_group_lists(FH2Context* context, void*) {
     if (!diagnostics.load()) return;
     const auto pass = static_cast<std::uint32_t>(context->rcx);
-    const int view = pass <= 5 ? 0 : spot_pass(pass) ? 1 : -1;
+    const int view = pass == camera_pass ? 0 : spot_pass(pass) ? 1 : -1;
     if (view < 0) return;
     __try {
         auto& stats = list_stats[tested_kind][view];
@@ -612,7 +615,7 @@ float object_distance(const FH2Context* context) {
 
 ObjectStats* object_entry(const FH2Context* context) {
     const auto pass = static_cast<std::uint32_t>(context->rsi);
-    const int view = pass <= 5 ? 0 : spot_pass(pass) ? 1 : -1;
+    const int view = pass == camera_pass ? 0 : spot_pass(pass) ? 1 : -1;
     if (view < 0) return nullptr;
     const bool prop = (load<std::uint64_t>(context->r13) >> 44) & 1;
     return &object_stats[view][prop];
@@ -665,16 +668,17 @@ void log_objects() {
 
 
 // The first few objects' LOD windows (metres) in the band the headlight passes now use.
-constexpr int band_dumps = 8;
+constexpr int band_dumps = 16;
 std::atomic<int> band_dumps_taken{0};
-char band_lines[band_dumps][320];
+constexpr int band_line_size = 640;
+char band_lines[band_dumps][band_line_size];
 std::atomic<bool> band_line_ready[band_dumps];
 std::atomic<std::int64_t> band_keys[band_dumps];
 
 void dump_band(Address object, std::uint32_t type, std::uint32_t subcat) {
     const auto cls = load<std::int32_t>(object + 0x10);
     const auto band_a = load<std::int32_t>(object + 0x18 + ((type + 6) * 3 + subcat) * 4);
-    std::int64_t key = (std::int64_t{cls} << 40) | (std::int64_t{subcat} << 32) | 1;
+    std::int64_t key = (std::int64_t{tested_kind} << 48) | (std::int64_t{cls} << 40) | (std::int64_t{subcat} << 32) | 1;
     if (band_a >= 0) {
         const auto rec = load<Address>(object + 0x18 + 0x30) + band_a * 32;
         key |= static_cast<std::int64_t>((load<Address>(rec + 8) - load<Address>(rec)) / 0x38) << 24;
@@ -687,27 +691,42 @@ void dump_band(Address object, std::uint32_t type, std::uint32_t subcat) {
     if (slot >= band_dumps) return;
     band_keys[slot] = key;
     char* line = band_lines[slot];
-    int length = std::snprintf(line, 320, "Group band: class %d type %u subcat %u", cls, type, subcat);
+    int length = std::snprintf(line, band_line_size, "Group band: kind %u class %d type %u subcat %u", tested_kind, cls, type, subcat);
     for (int set_index = 0; set_index < 2; ++set_index) {
         const auto set = object + (set_index ? 0x398 : 0x18);
         // Set B keeps its band indices at +0x28 (type * 3 + subcat) and its records at +0x10.
         const auto band = set_index ? load<std::int32_t>(set + 0x28 + (type * 3 + subcat) * 4)
                                     : load<std::int32_t>(set + ((type + 6) * 3 + subcat) * 4);
-        if (length > 0 && length < 320) length += std::snprintf(line + length, 320 - length, " | set %c", "AB"[set_index]);
+        if (length > 0 && length < band_line_size) length += std::snprintf(line + length, band_line_size - length, " | set %c", "AB"[set_index]);
         if (band < 0) continue;
         const auto rec = load<Address>(set + (set_index ? 0x10 : 0x30)) + band * 32;
         const auto items = load<Address>(rec);
         const auto count = set_index ? 0 : (load<Address>(rec + 8) - items) / 0x38;
-        if (length > 0 && length < 320) {
-            length += std::snprintf(line + length, 320 - length, " %.0f..%.0f m:", std::sqrt(load<float>(rec + 0x1C)),
+        if (length > 0 && length < band_line_size) {
+            length += std::snprintf(line + length, band_line_size - length, " %.0f..%.0f m:", std::sqrt(load<float>(rec + 0x1C)),
                 std::sqrt(load<float>(rec + 0x18)));
         }
         for (Address i = 0; i < count && i < 6; ++i) {
             const auto item = load<Address>(load<Address>(items + i * 0x38 + 8) + 0x40);
-            if (length <= 0 || length >= 320) break;
-            length += std::snprintf(line + length, 320 - length, " [%.0f..%.0f%s]", std::sqrt(load<float>(item + 0x10)),
+            if (length <= 0 || length >= band_line_size) break;
+            length += std::snprintf(line + length, band_line_size - length, " [%.0f..%.0f%s]", std::sqrt(load<float>(item + 0x10)),
                 std::sqrt(load<float>(item + 0x14)), load<std::uint8_t>(item + 0x28) ? " f" : "");
         }
+    }
+    // How far each pass type's bands reach for this group: shows which type keeps it longest.
+    if (length > 0 && length < band_line_size) length += std::snprintf(line + length, band_line_size - length, " | reach A/B m by type:");
+    for (const std::uint32_t t : {0u, 1u, 2u, 4u, 5u}) {
+        float reach[2]{-1.0f, -1.0f};
+        for (int set_index = 0; set_index < 2; ++set_index) {
+            const auto set = object + (set_index ? 0x398 : 0x18);
+            const auto band = set_index ? load<std::int32_t>(set + 0x28 + (t * 3 + subcat) * 4)
+                                        : load<std::int32_t>(set + ((t + 6) * 3 + subcat) * 4);
+            if (band < 0) continue;
+            reach[set_index] =
+                std::sqrt(load<float>(load<Address>(set + (set_index ? 0x10 : 0x30)) + band * 32 + 0x18));
+        }
+        if (length <= 0 || length >= band_line_size) break;
+        length += std::snprintf(line + length, band_line_size - length, " %u:%.0f/%.0f", t, reach[0], reach[1]);
     }
     band_line_ready[slot] = true;
 }
@@ -989,7 +1008,7 @@ DWORD WINAPI install(LPVOID) {
     for (std::size_t at = 0; at < sizeof(type_code); at += 4) {
         const bool class0 = at % 8 == 0;
         type_patch_code[at] = static_cast<unsigned char>(
-            class0 || group_cull_type == camera_cull_type ? group_cull_type : 9);
+            class0 || group_cull_type != sun_cull_type ? group_cull_type : 9);
     }
     type_patch = api->patch_bytes(mod, "Spot shadows cull instanced groups with the camera LOD band",
         reinterpret_cast<void*>(base + type_site), type_code, type_patch_code, sizeof(type_code));
@@ -1164,11 +1183,15 @@ FH2MOD_EXPORT int fh2mod_init(const FH2ModApi* platform) {
             const float range = static_cast<float>(_wtof(text));
             prop_group_range = range >= 0.5f && range <= 8.0f ? range : default_prop_group_range;
         }
-        // Only in the ini, read at startup: 1 = the camera's LODs (default), 4 = sun shadow LODs.
-        const auto cull_type = static_cast<int>(GetPrivateProfileIntW(L"Shadows", L"GroupCullType", -1, ini_path));
-        if (cull_type == sun_cull_type) group_cull_type = sun_cull_type;
-        else if (cull_type != camera_cull_type) {
-            WritePrivateProfileStringW(L"Shadows", L"GroupCullType", L"1", ini_path);
+        // Only in the ini, read at startup: 2 = main camera LODs (default), 1 = reflections,
+        // 0 = pass 17, 4 = sun shadow LODs. GroupCullType held the reflection band by mistake.
+        WritePrivateProfileStringW(L"Shadows", L"GroupCullType", nullptr, ini_path);
+        const auto cull_type = static_cast<int>(GetPrivateProfileIntW(L"Shadows", L"GroupCullBand", -1, ini_path));
+        if (cull_type == 0 || cull_type == reflection_cull_type || cull_type == camera_cull_type ||
+            cull_type == sun_cull_type) {
+            group_cull_type = cull_type;
+        } else {
+            WritePrivateProfileStringW(L"Shadows", L"GroupCullBand", L"2", ini_path);
         }
         // Only in the ini: how much further than they are casters are stored in the shadow maps.
         if (!GetPrivateProfileStringW(L"Shadows", L"ShadowDepthBias", L"", text, 16, ini_path)) {
