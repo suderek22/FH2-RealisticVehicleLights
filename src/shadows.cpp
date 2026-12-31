@@ -140,6 +140,9 @@ std::atomic<FH2Hook*> range_hook{nullptr};
 std::atomic<FH2Hook*> diagnostic_hooks[4]{};
 float prop_distance = default_prop_distance;
 float group_range = default_group_range;
+constexpr std::uint32_t prop_group_kind = 2;
+constexpr float default_prop_group_range = 3.0f;
+float prop_group_range = default_prop_group_range;
 float depth_bias = default_depth_bias;
 thread_local Address spot_view;
 thread_local std::uint32_t tested_kind = 7;
@@ -482,12 +485,11 @@ void note_group(Address group, std::uint32_t kind, bool native, bool dropped) {
 void note_spot_view(FH2Context* context, void*) {
     spot_view = spot_pass(static_cast<std::uint32_t>(context->r9)) ? context->rdx : 0;
     tested_near = -1.0f;
-    if (diagnostics.load()) {
-        __try {
-            tested_kind = load<std::uint32_t>(context->rsi + 0x38) & 7;
-        } __except (EXCEPTION_EXECUTE_HANDLER) {
-            tested_kind = 7;
-        }
+    tested_kind = 7;
+    if (!spot_view) return;
+    __try {
+        tested_kind = load<std::uint32_t>(context->rsi + 0x38) & 7;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
     }
 }
 
@@ -626,8 +628,10 @@ void widen_group_range(FH2Context* context, void*) {
         } __except (EXCEPTION_EXECUTE_HANDLER) {
         }
     }
-    if (group_range == 1.0f) return;
-    const float shrink = 1.0f / (group_range * group_range);
+    // Kind 2 groups (lamp posts, signs) only have a 50 m band in the game data, trees 100 m.
+    const float range = tested_kind == prop_group_kind ? prop_group_range : group_range;
+    if (range == 1.0f) return;
+    const float shrink = 1.0f / (range * range);
     context->xmm[6].f[0] *= shrink;
     context->xmm[7].f[0] *= shrink;
 }
@@ -982,6 +986,13 @@ FH2MOD_EXPORT int fh2mod_init(const FH2ModApi* platform) {
         } else {
             const float range = static_cast<float>(_wtof(text));
             group_range = range >= 0.5f && range <= 8.0f ? range : default_group_range;
+        }
+        // Only in the ini: the same for lamp posts and signs, whose stock band ends at 50 m.
+        if (!GetPrivateProfileStringW(L"Shadows", L"PropGroupShadowRange", L"", text, 16, ini_path)) {
+            WritePrivateProfileStringW(L"Shadows", L"PropGroupShadowRange", L"3.0", ini_path);
+        } else {
+            const float range = static_cast<float>(_wtof(text));
+            prop_group_range = range >= 0.5f && range <= 8.0f ? range : default_prop_group_range;
         }
         // Only in the ini, read at startup: 1 = the camera's LODs (default), 4 = sun shadow LODs.
         const auto cull_type = static_cast<int>(GetPrivateProfileIntW(L"Shadows", L"GroupCullType", -1, ini_path));
