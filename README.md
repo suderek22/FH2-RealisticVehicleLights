@@ -3,7 +3,7 @@
 An experimental Forza Horizon 2 mod for the 24 November 2015 Xbox One build running in Azimuth. It uses FH2's own two lamp projectors and world lighting, not a screen overlay or a stack of spotlights. The asymmetric mask is ECE-inspired for right-hand traffic, not a certified photometric profile.
 
 ## What changed in the lighting pipeline
-- The mod is global and leaves every car file alone. 353 of the 354 stock cars point all four headlamp spots (two near lamps, two far lamps on controllers 13/17) at the same two shared projector textures, `Cars/_library/Textures/headlight_projections/swatches/headlight_beam_projection_xenon_b_{l,r}_<guid>.swatchbin`. The mod replaces only those two textures through `Mount\mediaoverride`, so stock cones (55-99 degrees), ranges (15-120 m), intensities, colors, attenuation profiles and `Lights.bin` transforms stay exactly as each car defines them. Modded cars that reference the stock projectors follow the same beam; a car pack with its own projector keeps it.
+- The mod is global and leaves every car file alone. 353 of the 354 stock cars point all four headlamp spots (two near lamps, two far lamps on controllers 13/17) at the same two shared projector textures, `Cars/_library/Textures/headlight_projections/swatches/headlight_beam_projection_xenon_b_{l,r}_<guid>.swatchbin`. Since v0.7.1 both textures are embedded in the DLL and registered at startup through the platform's file API. The mod replaces only those two textures through `Mount\mediaoverride`, so stock cones (55-99 degrees), ranges (15-120 m), intensities, colors, attenuation profiles and `Lights.bin` transforms stay exactly as each car defines them. Modded cars that reference the stock projectors follow the same beam; a car pack with its own projector keeps it.
 - The stock projector is a near-white disc with a soft top edge at about v = +0.22 (row ~200 of 512). The replacement keeps that aim and reach. It sets its sharp, flat left cutoff lower, at v = +0.165: +0.20 was too high in game and +0.14 slightly too low. It adds a 15-degree kick-up on the right (up to +0.08), a hotspot just below the cutoff, a broad fill, a foreground that falls to about half, softer lateral edges, minimal leakage above the cutoff and a 1-texel blue/red fringe at the cutoff. Both lamps project the same pattern, so the two beams overlap into one asymmetric distribution. The first prototype replaced the stock cone, penumbra and profile and placed its cutoff much lower, which is why the beam only lit the ground just ahead of the car.
 - `vehicle_lights.py build` encodes the mask directly: BC7 sRGB through `etcpak`, all ten mips, written in the stock projectors' Xbox One tiling (2D macro tiles with an XOR pipe/bank swizzle for mips 0-1, 1D 8x8 micro tiles for the rest) with the stock header and GUIDs. The tiling was derived from the stock files and matches them block for block.
 - The renderer still samples the mask on actual geometry. Stock range, vehicle-specific color and activation are retained for the headlights; attenuation uses native profile 5. Road materials, depth, camera, tone mapping and exposure remain the game's responsibility. This mod does not add custom retroreflective materials.
@@ -27,16 +27,26 @@ The mask shape, car data and DLL build have offline checks. The world-caster pat
 Free-roam car paint does not sample spot shadow maps, so a car is shadowed on the road and world behind it but does not darken another car's body. Glass is drawn like the rest of the body, so windows block light. The penumbra comes from FH2's native map filtering, not from a lamp-size-dependent soft shadow. With more than four competing shadow-enabled lights, FH2 keeps the nearest four, so another car's lamps can take a slot. World occlusion draws extra geometry into up to four 1,024-pixel maps per frame; turn it off if frametime matters more.
 
 ## Build and install
-1. With Python 3 and `pip install etcpak`, write the two projectors into a new directory:
+### Players: single-DLL installation
+
+Requires Windows x64, Azimuth, FH2 Mod Platform 2.8.0 or newer, and the supported 24 November 2015 Xbox One game build. Copy **only `FH2RealisticVehicleLights.dll`** into Azimuth's `fh2-mods` directory and start the game. No Python, compiler, separate textures or supplied INI are needed. The DLL installs its two embedded beam textures into `Mount\mediaoverride` before the game loads them, including when native shadows are disabled. Settings are created next to the DLL.
+
+The platform rejects a path already claimed by another loaded mod and backs up manually installed overrides as `.bak` before replacing them. Installation failures are logged and prevent this mod's native lighting hooks from being installed. Removing the DLL lets the platform clean up its registered textures on the next startup; manually backed-up overrides are not automatically restored. No stock game files are edited.
+
+### Developers
+
+The generated projectors in `assets` are included in the DLL resources, so building needs no Python dependency. To regenerate or preview the beam with Python 3 and `pip install etcpak`:
    ```powershell
    python vehicle_lights.py build out\build
    ```
-   Merge `out\build\mediaoverride` into the game's `Mount\mediaoverride`, backing up any existing files at the same two paths. To revert, delete those two files. `python vehicle_lights.py preview out\low-beam.png` writes the mask as a PNG for inspection.
-2. For shadows, build the DLL with x64 LLVM-MinGW and the [FH2 Mod Platform headers](https://github.com/Trinculo54/FH2-Mod-Platform):
+   Copy the generated left and right projectors to `assets/headlight_l.swatchbin` and `assets/headlight_r.swatchbin`, respectively, then rebuild the DLL. `python vehicle_lights.py preview out\low-beam.png` writes the mask as a PNG for inspection.
+
+Build the DLL with x64 LLVM-MinGW and the [FH2 Mod Platform headers](https://github.com/Trinculo54/FH2-Mod-Platform):
    ```powershell
    cmake -S . -B build -G Ninja -DCMAKE_CXX_COMPILER=clang++ -DFH2_PLATFORM_INCLUDE_DIR='<platform-include>'
    cmake --build build
    ```
+   For embedded-resource installation tests, configure with `-DRVL_BUILD_TESTS=ON`, build, then run `ctest --test-dir build --output-on-failure`. Beam shape tests run with `python -m unittest discover -s tests`.
    Install the DLL into Azimuth's `fh2-mods` directory. Under Mods, set **Headlight shadows** to Off, Cars only, Cars and world, or Cars, world and props. **Native headlight shadows** (`NativeShadows`, needs a game restart) set to Off installs none of the shadow hooks or byte patches, leaving the stock spot shadow pipeline free for another shadow mod such as RT shadows; the beams and halogen dimming keep working and the mode row is hidden. The platform checks GitHub releases of `suderek22/FH2-RealisticVehicleLights` for updates. Values are saved in `FH2RealisticVehicleLights.ini` next to the DLL. `PropShadowDistance` (10-1000 m), `GroupShadowRange` and `PropGroupShadowRange` (0.5-8), `GroupCullBand` (2, 1, 0 or 4, read at startup; the old `GroupCullType` key is removed), `ShadowDepthBias` (0-0.2) and `ShadowMapSize` (1024, 2048 or 4096, read at startup) can only be set in the ini:
    ```ini
    [Shadows]

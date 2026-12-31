@@ -1268,6 +1268,37 @@ void slide_halogen(void*, const char*, float value) {
     WritePrivateProfileStringW(L"Beams", L"HalogenIntensity", text, ini_path);
 }
 
+bool install_beams() {
+    HMODULE self = nullptr;
+    if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+            reinterpret_cast<LPCWSTR>(&install_beams), &self)) {
+        api->log(mod, "Could not locate the module containing the embedded headlight beams.");
+        return false;
+    }
+    constexpr const char* paths[]{
+        "Cars\\_library\\Textures\\headlight_projections\\swatches\\"
+        "headlight_beam_projection_xenon_b_l_4202d3c1-b286-4003-8494-ec3aa9919883.swatchbin",
+        "Cars\\_library\\Textures\\headlight_projections\\swatches\\"
+        "headlight_beam_projection_xenon_b_r_2c315b0c-e147-4372-b697-3415c3110a18.swatchbin",
+    };
+    bool installed = true;
+    for (unsigned index = 0; index < 2; ++index) {
+        const auto resource = FindResourceW(self, MAKEINTRESOURCEW(101 + index), MAKEINTRESOURCEW(10));
+        const auto loaded = resource ? LoadResource(self, resource) : nullptr;
+        const auto data = loaded ? LockResource(loaded) : nullptr;
+        const auto size = resource ? SizeofResource(self, resource) : 0;
+        if (!data || !size) {
+            api->log(mod, "An embedded headlight beam texture could not be loaded.");
+            installed = false;
+        } else if (!api->set_file(mod, paths[index], data, size)) {
+            api->log(mod, "A headlight beam override could not be installed; see the platform file log for its path and cause.");
+            installed = false;
+        }
+    }
+    if (installed) api->log(mod, "Both embedded European headlight beams are installed through mediaoverride.");
+    return installed;
+}
+
 void toggle_native(void*, const char*, int value) {
     if (ini_path[0]) WritePrivateProfileStringW(L"Shadows", L"NativeShadows", value ? L"1" : L"0", ini_path);
 }
@@ -1293,7 +1324,7 @@ FH2MOD_EXPORT int fh2mod_init(const FH2ModApi* platform) {
         platform->size < offsetof(FH2ModApi, hook_instruction) + sizeof(platform->hook_instruction) ||
         !platform->register_mod || !platform->log || !platform->add_setting ||
         !platform->wait_for_code || !platform->hook_instruction ||
-        !platform->enable_hooks || !platform->disable_hooks || !platform->patch_bytes) return 0;
+        !platform->enable_hooks || !platform->disable_hooks || !platform->patch_bytes || !platform->set_file) return 0;
 
     api = platform;
     FH2ModInfo info{};
@@ -1307,6 +1338,11 @@ FH2MOD_EXPORT int fh2mod_init(const FH2ModApi* platform) {
                        "from cars and world geometry.";
     mod = api->register_mod(&info);
     if (!mod) return 0;
+
+    if (!install_beams()) {
+        api->log(mod, "Beam installation is incomplete; native lighting hooks were not installed.");
+        return 0;
+    }
 
     locate_ini();
     int mode = mode_cars;
