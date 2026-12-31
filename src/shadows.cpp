@@ -114,6 +114,11 @@ constexpr float default_prop_distance = 100.0f;
 // r13d = set A list): which lists and bands each group kind has in the camera and headlight passes.
 constexpr Address lists_site = 0x187525D;
 constexpr unsigned char lists_code[]{0x46, 0x8B, 0xBC, 0x8F, 0x38, 0x04, 0x00, 0x00};
+// Track object filter: lea eax,[rsi-0xD]; cmp eax,3 (spot flag test) and vmulss xmm4,xmm7,xmm10 (LOD test).
+constexpr Address object_flags_site = 0x135439D;
+constexpr unsigned char object_flags_code[]{0x8D, 0x46, 0xF3, 0x83, 0xF8, 0x03};
+constexpr Address object_lod_site = 0x135455F;
+constexpr unsigned char object_lod_code[]{0xC4, 0xC1, 0x42, 0x59, 0xE2};
 constexpr Address subcat_table = 0x2F59E90;
 
 enum Mode : int { mode_off, mode_cars, mode_world, mode_props };
@@ -137,7 +142,7 @@ std::atomic<FH2Hook*> group_hook{nullptr};
 std::atomic<FH2Hook*> prop_hook{nullptr};
 std::atomic<FH2Hook*> scale_hook{nullptr};
 std::atomic<FH2Hook*> range_hook{nullptr};
-std::atomic<FH2Hook*> diagnostic_hooks[4]{};
+std::atomic<FH2Hook*> diagnostic_hooks[6]{};
 float prop_distance = default_prop_distance;
 float group_range = default_group_range;
 constexpr std::uint32_t prop_group_kind = 2;
@@ -383,6 +388,7 @@ std::uint32_t reports;
 void log_group_kinds();
 void log_group_range();
 void log_group_lists();
+void log_objects();
 void log_bias();
 std::atomic<std::uint32_t> biased_maps;
 std::atomic<std::uint32_t> unbiased_maps;
@@ -418,6 +424,7 @@ void count_track_draw(FH2Context* context, void*) {
         log_group_kinds();
         log_group_range();
         log_group_lists();
+        log_objects();
     }
     if (reports == 2) log_bias();
     // Twelve reports (a minute) are enough to diagnose a scene without flooding the log.
@@ -486,7 +493,7 @@ void note_spot_view(FH2Context* context, void*) {
     spot_view = spot_pass(static_cast<std::uint32_t>(context->r9)) ? context->rdx : 0;
     tested_near = -1.0f;
     tested_kind = 7;
-    if (!spot_view) return;
+    if (!spot_view && !diagnostics.load()) return;
     __try {
         tested_kind = load<std::uint32_t>(context->rsi + 0x38) & 7;
     } __except (EXCEPTION_EXECUTE_HANDLER) {
@@ -565,6 +572,77 @@ int bucket(float metres) {
     int b = 0;
     while (b < bucket_count - 1 && metres >= bucket_limits[b]) ++b;
     return b;
+}
+
+// Diagnostics for single (track) objects such as intact lamp posts and signs: per distance from
+// the pass eye, how many reached the spot flag test (game+0x135439D), lacked the spot flag (bit 2),
+// reached the LOD test (game+0x135455F) and were beyond their last LOD distance (word +0xF6).
+struct ObjectStats {
+    std::atomic<std::uint32_t> arrived[bucket_count], unflagged[bucket_count], tested[bucket_count],
+        beyond[bucket_count], last_lod;
+};
+ObjectStats object_stats[2][2];
+
+float object_distance(const FH2Context* context) {
+    const auto view = load<Address>(context->r10) + context->rsi * 0xC0;
+    const auto object = context->r15;
+    const float dx = load<float>(view + 0xA0) - load<float>(object + 0xCC);
+    const float dy = load<float>(view + 0xA4) - load<float>(object + 0xD0);
+    const float dz = -load<float>(view + 0xA8) - load<float>(object + 0xD4);
+    return std::sqrt(dx * dx + dy * dy + dz * dz);
+}
+
+ObjectStats* object_entry(const FH2Context* context) {
+    const auto pass = static_cast<std::uint32_t>(context->rsi);
+    const int view = pass <= 5 ? 0 : spot_pass(pass) ? 1 : -1;
+    if (view < 0) return nullptr;
+    const bool prop = (load<std::uint64_t>(context->r13) >> 44) & 1;
+    return &object_stats[view][prop];
+}
+
+void count_object_flags(FH2Context* context, void*) {
+    if (!diagnostics.load()) return;
+    __try {
+        auto* stats = object_entry(context);
+        if (!stats) return;
+        const int b = bucket(object_distance(context));
+        ++stats->arrived[b];
+        if (spot_pass(context->rsi) && !(context->rdx & 4)) ++stats->unflagged[b];
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }
+}
+
+void count_object_lod(FH2Context* context, void*) {
+    if (!diagnostics.load()) return;
+    __try {
+        auto* stats = object_entry(context);
+        if (!stats) return;
+        const int b = bucket(object_distance(context));
+        ++stats->tested[b];
+        const float last = load<std::uint16_t>(context->r15 + 0xF6);
+        if (context->xmm[7].f[0] * context->xmm[10].f[0] >= last * last) ++stats->beyond[b];
+        if (static_cast<std::uint32_t>(last) > stats->last_lod.load()) stats->last_lod = static_cast<std::uint32_t>(last);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }
+}
+
+void log_objects() {
+    static const char* const names[2][2]{{"camera other", "camera prop"}, {"headlight other", "headlight prop"}};
+    for (int view = 0; view < 2; ++view) {
+        for (int prop = 0; prop < 2; ++prop) {
+            const auto& s = object_stats[view][prop];
+            char line[400];
+            int length = std::snprintf(line, sizeof(line),
+                "Track objects %s (<25/<50/<100/<200/more m, arrived/no spot flag/LOD tested/beyond last LOD), "
+                "last LOD up to %u m:",
+                names[view][prop], s.last_lod.load());
+            for (int b = 0; b < bucket_count && length > 0 && length < static_cast<int>(sizeof(line)); ++b) {
+                length += std::snprintf(line + length, sizeof(line) - length, " %u/%u/%u/%u", s.arrived[b].load(),
+                    s.unflagged[b].load(), s.tested[b].load(), s.beyond[b].load());
+            }
+            api->log(mod, line);
+        }
+    }
 }
 
 // The first few objects' LOD windows (metres) in the band the headlight passes now use.
@@ -880,6 +958,10 @@ DWORD WINAPI install(LPVOID) {
         "Count drawn world shadow instances", count_instance_draw, diagnostic_hooks[2]);
     hook_diagnostic(base, lists_site, lists_code, sizeof(lists_code),
         "Count instanced group lists", count_group_lists, diagnostic_hooks[3]);
+    hook_diagnostic(base, object_flags_site, object_flags_code, sizeof(object_flags_code),
+        "Count track objects at the spot flag test", count_object_flags, diagnostic_hooks[4]);
+    hook_diagnostic(base, object_lod_site, object_lod_code, sizeof(object_lod_code),
+        "Count track objects at the LOD test", count_object_lod, diagnostic_hooks[5]);
     apply_world(enabled.load() && world_occlusion.load());
     return 0;
 }
@@ -901,6 +983,12 @@ void set_mode(int mode) {
         next_report = 0;
         reports = 0;
         for (int b = 0; b < bucket_count; ++b) reached[b] = passed[b] = 0;
+        for (auto& view : object_stats) {
+            for (auto& s : view) {
+                for (int b = 0; b < bucket_count; ++b) s.arrived[b] = s.unflagged[b] = s.tested[b] = s.beyond[b] = 0;
+                s.last_lod = 0;
+            }
+        }
         for (auto& kind : list_stats) {
             for (auto& s : kind) {
                 s.tests = s.list_a = s.list_b = s.band_a = s.band_b = s.skipped = s.reach_a = s.reach_b = 0;
