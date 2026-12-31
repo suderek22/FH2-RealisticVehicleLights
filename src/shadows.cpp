@@ -115,6 +115,13 @@ constexpr bool prop_group(std::uint32_t kind) {
 // (radius +0xC8, centre +0xCC) and [r10] = pass views (0xC0 each, eye at +0xA0, z negated).
 constexpr Address prop_site = 0x1354379;
 constexpr unsigned char prop_code[]{0xA8, 0x01, 0x74, 0x20, 0x83, 0xFE, 0x14};
+// Right after the flags load at game+0x135421E (mov rax, rdx; shr rax, 0x29): objects with bit 41
+// or 43 are dropped from every pass except the camera (with bit 44) and passes 20/21, which cache
+// the static sun shadows. Intact lamp posts, signs, chairs and other smashables carry them, so they
+// had sun shadows but no headlight shadows until physics took them over near the car.
+constexpr Address cached_site = 0x1354222;
+constexpr unsigned char cached_code[]{0x48, 0x8B, 0xC2, 0x48, 0xC1, 0xE8, 0x29};
+constexpr std::uint64_t cached_bits = (std::uint64_t{1} << 41) | (std::uint64_t{1} << 43);
 constexpr float default_prop_distance = 100.0f;
 // Diagnostics at the start of the group cull (game+0x187525D: rdi = object, rcx = pass, r10 = sub-list,
 // r13d = set A list): which lists and bands each group kind has in the camera and headlight passes.
@@ -125,11 +132,6 @@ constexpr Address object_flags_site = 0x135439D;
 constexpr unsigned char object_flags_code[]{0x8D, 0x46, 0xF3, 0x83, 0xF8, 0x03};
 constexpr Address object_lod_site = 0x135455F;
 constexpr unsigned char object_lod_code[]{0xC4, 0xC1, 0x42, 0x59, 0xE2};
-// The size and frustum test after the LOD pick (game+0x133ADC0), first instruction after its prolog
-// (which ends with the xmm6 save): mov edx, [rsp+0xB0] (the pass), with rbx = object and r9 = entry.
-constexpr Address size_cull_site = 0x133ADF0;
-constexpr unsigned char size_cull_code[]{0x8B, 0x94, 0x24, 0xB0, 0x00, 0x00, 0x00};
-constexpr float default_small_object_range = 10.0f;
 constexpr Address subcat_table = 0x2F59E90;
 
 enum Mode : int { mode_off, mode_cars, mode_world, mode_props };
@@ -151,10 +153,9 @@ std::atomic<bool> generator_checked{false};
 std::atomic<bool> prop_occlusion{false};
 std::atomic<FH2Hook*> group_hook{nullptr};
 std::atomic<FH2Hook*> prop_hook{nullptr};
+std::atomic<FH2Hook*> cached_hook{nullptr};
 std::atomic<FH2Hook*> scale_hook{nullptr};
 std::atomic<FH2Hook*> range_hook{nullptr};
-std::atomic<FH2Hook*> size_hook{nullptr};
-float small_object_range = default_small_object_range;
 std::atomic<FH2Hook*> diagnostic_hooks[6]{};
 float prop_distance = default_prop_distance;
 float group_range = default_group_range;
@@ -404,7 +405,7 @@ void log_group_kinds();
 void log_group_range();
 void log_group_lists();
 void log_objects();
-void log_size_cull();
+void log_cached();
 void log_bias();
 std::atomic<std::uint32_t> biased_maps;
 std::atomic<std::uint32_t> unbiased_maps;
@@ -441,7 +442,7 @@ void count_track_draw(FH2Context* context, void*) {
         log_group_range();
         log_group_lists();
         log_objects();
-        log_size_cull();
+        log_cached();
     }
     if (reports == 2) log_bias();
     // Twelve reports (a minute) are enough to diagnose a scene without flooding the log.
@@ -662,80 +663,6 @@ void log_objects() {
     }
 }
 
-// game+0x133ADC0 (called after the LOD pick with rdx = object, r9 = the pass's cull entry and the
-// pass as its fifth argument) culls small objects by size: squared distance from the entry's
-// position times entry+0x10 against the object's radius (+0xC8) times entry+0x18, unless entry+0x14
-// is negative (general branch at game+0x133AEEE; the box test on +0xD8..+0xEC and +0xA8 is only
-// for pass 20, so the diagnostic below mirrors the headlight passes exactly). The headlight entries cut lamp posts and signs a few metres from the lamp, while
-// buildings and trees are big enough to pass. For headlight passes in the world modes the object
-// is tested against a copy of the entry whose distance term is divided by SmallObjectShadowRange
-// squared, so the cut-off moves that many times further out.
-struct alignas(16) CullEntry {
-    float v[8];
-};
-thread_local CullEntry relaxed_entry;
-std::atomic<float> stock_cull[queue_slots][3];
-std::atomic<std::uint32_t> size_tested[bucket_count];
-std::atomic<std::uint32_t> size_culled[bucket_count];
-std::atomic<std::uint32_t> size_kept[bucket_count];
-
-void relax_size_cull(FH2Context* context, void*) {
-    __try {
-        const auto pass = load<std::uint32_t>(context->rsp + 0xB0);
-        if (!spot_pass(pass)) return;
-        const auto* entry = reinterpret_cast<const float*>(context->r9);
-        const auto object = context->rbx;
-        const float k1 = entry[4];
-        const float limit = entry[5];
-        const float k2 = entry[6];
-        if (diagnostics.load()) {
-            auto& stock = stock_cull[pass - first_spot_pass];
-            stock[0] = k1;
-            stock[1] = limit;
-            stock[2] = k2;
-        }
-        if (limit < 0.0f || (load<std::uint32_t>(object + 0xB8) >> 13) & 1) return;
-        const float range = small_object_range * small_object_range;
-        if (diagnostics.load()) {
-            float d2 = 0.0f;
-            for (int axis = 0; axis < 3; ++axis) {
-                const float d = load<float>(object + 0xCC + axis * 4) - entry[axis];
-                d2 += d * d;
-            }
-            const float size = load<float>(object + 0xC8) * k2;
-            const int b = bucket(std::sqrt(d2));
-            ++size_tested[b];
-            if (d2 * k1 > size) {
-                ++size_culled[b];
-                if (d2 * k1 / range <= size) ++size_kept[b];
-            }
-        }
-        std::memcpy(relaxed_entry.v, entry, sizeof(relaxed_entry.v));
-        relaxed_entry.v[4] = k1 / range;
-        context->r9 = reinterpret_cast<std::uint64_t>(relaxed_entry.v);
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-    }
-}
-
-void log_size_cull() {
-    char line[512];
-    int length = std::snprintf(line, sizeof(line),
-        "Headlight size cull x%.1f (<25/<50/<100/<200/more m, tested/stock culled/kept):",
-        static_cast<double>(small_object_range));
-    for (int b = 0; b < bucket_count && length > 0 && length < static_cast<int>(sizeof(line)); ++b) {
-        length += std::snprintf(line + length, sizeof(line) - length, " %u/%u/%u", size_tested[b].load(),
-            size_culled[b].load(), size_kept[b].load());
-    }
-    for (std::uint32_t i = 0; i < queue_slots && length > 0 && length < static_cast<int>(sizeof(line)); ++i) {
-        const float k1 = stock_cull[i][0].load();
-        const float k2 = stock_cull[i][2].load();
-        // Distance at which the stock entry cuts an object of 1 m radius.
-        const float cut = k1 > 0.0f && k2 > 0.0f ? std::sqrt(k2 / k1) : -1.0f;
-        length += std::snprintf(line + length, sizeof(line) - length, " | pass %u: %g/%g/%g (1 m cut %.1f m)",
-            first_spot_pass + i, k1, stock_cull[i][1].load(), k2, cut);
-    }
-    api->log(mod, line);
-}
 
 // The first few objects' LOD windows (metres) in the band the headlight passes now use.
 constexpr int band_dumps = 8;
@@ -939,6 +866,36 @@ void keep_near_props(FH2Context* context, void*) {
     if (diagnostics.load()) ++counts[context->rsi].props;
 }
 
+std::atomic<std::uint32_t> cached_seen[bucket_count];
+std::atomic<std::uint32_t> cached_kept[bucket_count];
+
+void keep_cached_casters(FH2Context* context, void*) {
+    if (!(context->rdx & cached_bits) || !prop_occlusion.load() || !spot_pass(context->rsi)) return;
+    __try {
+        const float distance = object_distance(context);
+        const bool in_range = distance <= prop_distance + load<float>(context->r15 + 0xC8);
+        if (diagnostics.load()) {
+            const int b = bucket(distance);
+            ++cached_seen[b];
+            if (in_range) ++cached_kept[b];
+        }
+        // Only the register copy changes: the camera and sun passes still read the stored flags.
+        if (in_range) context->rdx &= ~cached_bits;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }
+}
+
+void log_cached() {
+    char line[256];
+    int length = std::snprintf(line, sizeof(line),
+        "Headlight static-shadow casters (<25/<50/<100/<200/more m, seen/kept):");
+    for (int b = 0; b < bucket_count && length > 0 && length < static_cast<int>(sizeof(line)); ++b) {
+        length += std::snprintf(line + length, sizeof(line) - length, " %u/%u", cached_seen[b].load(),
+            cached_kept[b].load());
+    }
+    api->log(mod, line);
+}
+
 void hook_diagnostic(Address base, Address site, const unsigned char* code, std::size_t size, const char* name,
     FH2InstructionFn fn, std::atomic<FH2Hook*>& slot) {
     if (std::memcmp(reinterpret_cast<const void*>(base + site), code, size) != 0) {
@@ -961,8 +918,8 @@ void apply_world(bool on) {
     toggle(group_hook.load(), on);
     toggle(scale_hook.load(), on);
     toggle(range_hook.load(), on);
-    toggle(size_hook.load(), on);
     toggle(prop_hook.load(), on && prop_occlusion.load());
+    toggle(cached_hook.load(), on && prop_occlusion.load());
     for (const auto& hook : diagnostic_hooks) toggle(hook.load(), on);
 }
 
@@ -1046,6 +1003,11 @@ DWORD WINAPI install(LPVOID) {
     prop_hook = hook_spot_filter(base, prop_site, prop_code, sizeof(prop_code),
         "Spot shadows draw nearby props", keep_near_props);
     if (!prop_hook.load()) api->log(mod, "Props will not block headlights: the prop filter could not be hooked.");
+    cached_hook = hook_spot_filter(base, cached_site, cached_code, sizeof(cached_code),
+        "Spot shadows draw static sun-shadow casters", keep_cached_casters);
+    if (!cached_hook.load()) {
+        api->log(mod, "Lamp posts, signs and chairs will not block headlights: the filter could not be hooked.");
+    }
     scale_hook = hook_spot_filter(base, scale_site, scale_code, sizeof(scale_code),
         "Spot shadows find the headlight views", note_spot_view);
     range_hook = hook_spot_filter(base, range_site, range_code, sizeof(range_code),
@@ -1053,9 +1015,6 @@ DWORD WINAPI install(LPVOID) {
     if (!scale_hook.load() || !range_hook.load()) {
         api->log(mod, "Grouped props keep their short headlight shadow range.");
     }
-    size_hook = hook_spot_filter(base, size_cull_site, size_cull_code, sizeof(size_cull_code),
-        "Spot shadows widen the small object cull", relax_size_cull);
-    if (!size_hook.load()) api->log(mod, "Lamp posts and signs keep their short headlight shadow range.");
     if (const auto bias = hook_spot_filter(base, bias_site, bias_code, sizeof(bias_code),
             "Spot shadow maps get a depth bias", bias_shadow_depth)) {
         api->enable_hooks(mod, bias);
@@ -1111,7 +1070,7 @@ void set_mode(int mode) {
                 s.last_lod = 0;
             }
         }
-        for (int b = 0; b < bucket_count; ++b) size_tested[b] = size_culled[b] = size_kept[b] = 0;
+        for (int b = 0; b < bucket_count; ++b) cached_seen[b] = cached_kept[b] = 0;
         for (auto& kind : list_stats) {
             for (auto& s : kind) {
                 s.tests = s.list_a = s.list_b = s.band_a = s.band_b = s.skipped = s.reach_a = s.reach_b = 0;
@@ -1217,13 +1176,6 @@ FH2MOD_EXPORT int fh2mod_init(const FH2ModApi* platform) {
         } else {
             const float bias = static_cast<float>(_wtof(text));
             depth_bias = bias >= 0.0f && bias <= 0.2f ? bias : default_depth_bias;
-        }
-        // Only in the ini: how many times further than stock small objects cast headlight shadows.
-        if (!GetPrivateProfileStringW(L"Shadows", L"SmallObjectShadowRange", L"", text, 16, ini_path)) {
-            WritePrivateProfileStringW(L"Shadows", L"SmallObjectShadowRange", L"10", ini_path);
-        } else {
-            const float range = static_cast<float>(_wtof(text));
-            small_object_range = range >= 1.0f && range <= 50.0f ? range : default_small_object_range;
         }
         // Only in the ini, read at startup: headlight shadow map size (1024 stock, 2048 or 4096).
         switch (GetPrivateProfileIntW(L"Shadows", L"ShadowMapSize", 0, ini_path)) {
