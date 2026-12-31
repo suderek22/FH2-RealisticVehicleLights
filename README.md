@@ -37,9 +37,10 @@ Free-roam car paint does not sample spot shadow maps, so a car is shadowed on th
    cmake -S . -B build -G Ninja -DCMAKE_CXX_COMPILER=clang++ -DFH2_PLATFORM_INCLUDE_DIR='<platform-include>'
    cmake --build build
    ```
-   Install the DLL into Azimuth's `fh2-mods` directory. Under Mods, set **Headlight shadows** to Off, Cars only, Cars and world, or Cars, world and props. Values are saved in `FH2RealisticVehicleLights.ini` next to the DLL. `PropShadowDistance` (10-1000 m), `GroupShadowRange` and `PropGroupShadowRange` (0.5-8), `GroupCullBand` (2, 1, 0 or 4, read at startup; the old `GroupCullType` key is removed), `ShadowDepthBias` (0-0.2) and `ShadowMapSize` (1024, 2048 or 4096, read at startup) can only be set in the ini:
+   Install the DLL into Azimuth's `fh2-mods` directory. Under Mods, set **Headlight shadows** to Off, Cars only, Cars and world, or Cars, world and props. **Native headlight shadows** (`NativeShadows`, needs a game restart) set to Off installs none of the shadow hooks or byte patches, leaving the stock spot shadow pipeline free for another shadow mod such as RT shadows; the beams and halogen dimming keep working and the mode row is hidden. The platform checks GitHub releases of `suderek22/FH2-RealisticVehicleLights` for updates. Values are saved in `FH2RealisticVehicleLights.ini` next to the DLL. `PropShadowDistance` (10-1000 m), `GroupShadowRange` and `PropGroupShadowRange` (0.5-8), `GroupCullBand` (2, 1, 0 or 4, read at startup; the old `GroupCullType` key is removed), `ShadowDepthBias` (0-0.2) and `ShadowMapSize` (1024, 2048 or 4096, read at startup) can only be set in the ini:
    ```ini
    [Shadows]
+   NativeShadows=1
    Mode=2
    PropShadowDistance=100
    GroupShadowRange=1.0

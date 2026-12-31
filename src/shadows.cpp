@@ -148,6 +148,9 @@ std::atomic<bool> enabled{false};
 std::atomic<bool> world_occlusion{true};
 std::atomic<FH2Hook*> terrain_patch{nullptr};
 std::atomic<float> halogen_scale{0.75f};
+// NativeShadows=0 (read at startup) installs none of the shadow hooks or patches, leaving the
+// spot shadow pipeline stock for other shadow mods; only the halogen dimming hook is installed.
+bool native_shadows = true;
 std::atomic<bool> diagnostics{false};
 std::atomic<bool> world_flags_written{false};
 std::atomic<bool> layout_error{false};
@@ -284,7 +287,9 @@ Eligibility active_shadow_spot(Address system, bool shadows) {
                 const bool headlight_range = load<float>(preset + range) >= min_headlight_range;
                 const bool headlamp = headlight_projector(preset);
                 if (headlight_range && headlamp) dim_halogen(preset);
-                if (*type == shadow_map && !headlight_range && headlamp) {
+                if (!native_shadows) {
+                    // Shadow types stay as the game (or another shadow mod) set them.
+                } else if (*type == shadow_map && !headlight_range && headlamp) {
                     // BetterBlinkers clones a headlamp preset for its short indicator beams.
                     *type = 0;
                 } else if (!shadows) {
@@ -296,7 +301,7 @@ Eligibility active_shadow_spot(Address system, bool shadows) {
                         api->log(mod, "Headlight projectors found; their spots now request shadow maps.");
                     }
                 }
-                if (shadows && *type == shadow_map) result = Eligibility::active;
+                if (native_shadows && shadows && *type == shadow_map) result = Eligibility::active;
             }
             if (item == last) return result;
             item = load<Address>(item + 8);
@@ -1094,6 +1099,21 @@ bool matches(Address site, const unsigned char (&bytes)[N]) {
 DWORD WINAPI install(LPVOID) {
     const auto base = reinterpret_cast<Address>(api->wait_for_code(INFINITE));
     game_base = base;
+    if (!native_shadows) {
+        // Only the hook that dims halogen presets; it leaves the shadow flag (rbx) untouched.
+        if (!base || !matches(base + setup_site, setup_code)) {
+            api->log(mod, "Halogen dimming was not installed: game bytes did not match.");
+            return 0;
+        }
+        const auto dim = api->hook_instruction(mod, "Dim halogen headlamps",
+            reinterpret_cast<void*>(base + setup_site), select_shadows, nullptr);
+        if (!dim || !api->enable_hooks(mod, dim)) {
+            api->log(mod, "Halogen dimming could not be installed.");
+            return 0;
+        }
+        api->log(mod, "Native headlight shadows are off (NativeShadows=0): no shadow hooks or patches installed.");
+        return 0;
+    }
     if (!base || !matches(base + setup_site, setup_code) || !matches(base + draw_site, draw_code)) {
         api->log(mod, "Experimental shadow hooks were not installed: game bytes did not match.");
         return 0;
@@ -1248,6 +1268,10 @@ void slide_halogen(void*, const char*, float value) {
     WritePrivateProfileStringW(L"Beams", L"HalogenIntensity", text, ini_path);
 }
 
+void toggle_native(void*, const char*, int value) {
+    if (ini_path[0]) WritePrivateProfileStringW(L"Shadows", L"NativeShadows", value ? L"1" : L"0", ini_path);
+}
+
 void locate_ini() {
     HMODULE self = nullptr;
     if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
@@ -1276,6 +1300,8 @@ FH2MOD_EXPORT int fh2mod_init(const FH2ModApi* platform) {
     info.size = sizeof(info);
     info.name = "FH2 Realistic Vehicle Lights";
     info.version = RVL_VERSION;
+    info.github_repo = "suderek22/FH2-RealisticVehicleLights";
+    info.check_updates = 1;
     info.platform_version = "2.8.0";
     info.description = "European low beams for every car, dimmer halogen lamps and native headlight shadows "
                        "from cars and world geometry.";
@@ -1293,6 +1319,9 @@ FH2MOD_EXPORT int fh2mod_init(const FH2ModApi* platform) {
             mode = !cars ? mode_off : world ? mode_world : mode_cars;
         }
         wchar_t text[16]{};
+        // Read at startup only: 0 leaves the spot shadow pipeline to other shadow mods.
+        native_shadows = GetPrivateProfileIntW(L"Shadows", L"NativeShadows", 1, ini_path) != 0;
+        WritePrivateProfileStringW(L"Shadows", L"NativeShadows", native_shadows ? L"1" : L"0", ini_path);
         GetPrivateProfileStringW(L"Beams", L"HalogenIntensity", L"0.75", text, 16, ini_path);
         const float scale = static_cast<float>(_wtof(text));
         halogen_scale = scale >= 0.3f && scale <= 1.0f ? scale : 0.75f;
@@ -1342,7 +1371,18 @@ FH2MOD_EXPORT int fh2mod_init(const FH2ModApi* platform) {
         default: WritePrivateProfileStringW(L"Shadows", L"ShadowMapSize", L"2048", ini_path); break;
         }
     }
-    set_mode(mode);
+    set_mode(native_shadows ? mode : mode_off);
+
+    FH2Setting native{};
+    native.size = sizeof(native);
+    native.key = "NativeShadows";
+    native.label = "Native headlight shadows";
+    native.description = "Off: this mod installs no shadow hooks at all, so another shadow mod (such as RT "
+                         "shadows) can handle headlight shadows. Beams and halogen dimming stay. Restart the game "
+                         "to apply.";
+    native.value = native_shadows ? 1 : 0;
+    native.needs_restart = 1;
+    native.on_change = toggle_native;
 
     static const char* const modes[]{"Off", "Cars only", "Cars and world", "Cars, world and props"};
     FH2Setting setting{};
@@ -1369,7 +1409,8 @@ FH2MOD_EXPORT int fh2mod_init(const FH2ModApi* platform) {
     halogen.slider_value = halogen_scale.load();
     halogen.display_scale = 100.0f;
     halogen.on_slide = slide_halogen;
-    if (!api->add_setting(mod, &setting) || !api->add_setting(mod, &halogen)) {
+    if (!api->add_setting(mod, &native) || (native_shadows && !api->add_setting(mod, &setting)) ||
+        !api->add_setting(mod, &halogen)) {
         api->log(mod, "Headlight shadows were disabled because the settings rows could not be added.");
         enabled = false;
         return 0;
