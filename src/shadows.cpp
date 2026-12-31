@@ -409,6 +409,7 @@ void log_group_range();
 void log_group_lists();
 void log_objects();
 void log_cached();
+void log_planes();
 void log_bias();
 std::atomic<std::uint32_t> biased_maps;
 std::atomic<std::uint32_t> unbiased_maps;
@@ -446,6 +447,7 @@ void count_track_draw(FH2Context* context, void*) {
         log_group_lists();
         log_objects();
         log_cached();
+        log_planes();
     }
     if (reports == 2) log_bias();
     // Twelve reports (a minute) are enough to diagnose a scene without flooding the log.
@@ -510,13 +512,96 @@ void note_group(Address group, std::uint32_t kind, bool native, bool dropped) {
     }
 }
 
+// The headlight views' frustum planes (view + 0x00, six float4 planes, n.p + w >= 0 inside) also cull
+// every set B instance (game+0x1875B48, lamp posts, signs, chairs). Their near/far pair is the one with
+// opposite normals; the far plane is the one the eye is far inside of. A far plane only a few metres
+// out would explain small props casting only next to the car, so it is logged and pushed out.
+struct PlaneNote {
+    std::atomic<bool> taken{false};
+    float planes[24];
+    float eye[3];
+};
+PlaneNote plane_notes[2];
+std::atomic<std::uint32_t> far_extended;
+std::atomic<float> far_before{-1.0f};
+
+float plane_distance(const float* plane, const float* p) {
+    return plane[0] * p[0] + plane[1] * p[1] + plane[2] * p[2] + plane[3];
+}
+
+void note_planes(Address view, int slot) {
+    auto& note = plane_notes[slot];
+    if (note.taken.exchange(true)) return;
+    std::memcpy(note.planes, reinterpret_cast<const void*>(view), sizeof(note.planes));
+    std::memcpy(note.eye, reinterpret_cast<const void*>(view + 0xA0), sizeof(note.eye));
+}
+
+void extend_far_plane(Address view) {
+    auto* planes = reinterpret_cast<float*>(view);
+    const float* raw = reinterpret_cast<const float*>(view + 0xA0);
+    for (int i = 0; i < 6; ++i) {
+        for (int j = i + 1; j < 6; ++j) {
+            const float* a = planes + i * 4;
+            const float* b = planes + j * 4;
+            if (a[0] * b[0] + a[1] * b[1] + a[2] * b[2] > -0.95f) continue;
+            // Some views store the eye's z negated; the near plane passes right by the true eye.
+            const float eye_z[3]{raw[0], raw[1], raw[2]};
+            const float eye_nz[3]{raw[0], raw[1], -raw[2]};
+            const bool flip = std::fmin(std::fabs(plane_distance(a, eye_nz)), std::fabs(plane_distance(b, eye_nz))) <
+                std::fmin(std::fabs(plane_distance(a, eye_z)), std::fabs(plane_distance(b, eye_z)));
+            const float* eye = flip ? eye_nz : eye_z;
+            const float da = plane_distance(a, eye);
+            const float db = plane_distance(b, eye);
+            float* far_plane = da > db ? planes + i * 4 : planes + j * 4;
+            const float far_distance = da > db ? da : db;
+            const float length = std::sqrt(far_plane[0] * far_plane[0] + far_plane[1] * far_plane[1] +
+                far_plane[2] * far_plane[2]);
+            if (length < 1e-4f) return;
+            const float metres = far_distance / length;
+            const float target = prop_distance > 150.0f ? prop_distance : 150.0f;
+            if (metres <= 0.0f || metres >= target) return;
+            far_before = metres;
+            far_plane[3] += (target - metres) * length;
+            ++far_extended;
+            return;
+        }
+    }
+}
+
+void log_planes() {
+    static const char* const names[2]{"camera", "headlight"};
+    for (int slot = 0; slot < 2; ++slot) {
+        auto& note = plane_notes[slot];
+        if (!note.taken.load()) continue;
+        char line[640];
+        int length = std::snprintf(line, sizeof(line), "View planes %s, eye %.1f %.1f %.1f, eye distance (z, -z):",
+            names[slot], note.eye[0], note.eye[1], note.eye[2]);
+        const float eye_z[3]{note.eye[0], note.eye[1], note.eye[2]};
+        const float eye_nz[3]{note.eye[0], note.eye[1], -note.eye[2]};
+        for (int i = 0; i < 6 && length > 0 && length < static_cast<int>(sizeof(line)); ++i) {
+            const float* p = note.planes + i * 4;
+            length += std::snprintf(line + length, sizeof(line) - length, " [%.2f %.2f %.2f %.1f: %.1f/%.1f]", p[0],
+                p[1], p[2], p[3], plane_distance(p, eye_z), plane_distance(p, eye_nz));
+        }
+        api->log(mod, line);
+        note.taken = false;
+    }
+    char line[160];
+    std::snprintf(line, sizeof(line), "Headlight far planes pushed out: %u (last one was %.1f m)", far_extended.load(),
+        far_before.load());
+    api->log(mod, line);
+}
+
 void note_spot_view(FH2Context* context, void*) {
-    spot_view = spot_pass(static_cast<std::uint32_t>(context->r9)) ? context->rdx : 0;
+    const auto pass = static_cast<std::uint32_t>(context->r9);
+    spot_view = spot_pass(pass) ? context->rdx : 0;
     tested_near = -1.0f;
     tested_kind = 7;
     if (!spot_view && !diagnostics.load()) return;
     __try {
         tested_kind = load<std::uint32_t>(context->rsi + 0x38) & 7;
+        if (diagnostics.load() && (spot_view || pass == camera_pass)) note_planes(context->rdx, spot_view ? 1 : 0);
+        if (spot_view && world_occlusion.load()) extend_far_plane(spot_view);
     } __except (EXCEPTION_EXECUTE_HANDLER) {
     }
 }
