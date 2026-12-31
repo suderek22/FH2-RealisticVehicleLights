@@ -119,6 +119,9 @@ constexpr Address object_flags_site = 0x135439D;
 constexpr unsigned char object_flags_code[]{0x8D, 0x46, 0xF3, 0x83, 0xF8, 0x03};
 constexpr Address object_lod_site = 0x135455F;
 constexpr unsigned char object_lod_code[]{0xC4, 0xC1, 0x42, 0x59, 0xE2};
+// Right after the shadow passes' LOD pick (call game+0x1139200): test al,al; sete dil.
+constexpr Address lod_result_site = 0x135464F;
+constexpr unsigned char lod_result_code[]{0x84, 0xC0, 0x40, 0x0F, 0x94, 0xC7};
 constexpr Address subcat_table = 0x2F59E90;
 
 enum Mode : int { mode_off, mode_cars, mode_world, mode_props };
@@ -142,6 +145,7 @@ std::atomic<FH2Hook*> group_hook{nullptr};
 std::atomic<FH2Hook*> prop_hook{nullptr};
 std::atomic<FH2Hook*> scale_hook{nullptr};
 std::atomic<FH2Hook*> range_hook{nullptr};
+std::atomic<FH2Hook*> lod_hook{nullptr};
 std::atomic<FH2Hook*> diagnostic_hooks[6]{};
 float prop_distance = default_prop_distance;
 float group_range = default_group_range;
@@ -579,7 +583,7 @@ int bucket(float metres) {
 // reached the LOD test (game+0x135455F) and were beyond their last LOD distance (word +0xF6).
 struct ObjectStats {
     std::atomic<std::uint32_t> arrived[bucket_count], unflagged[bucket_count], tested[bucket_count],
-        beyond[bucket_count], last_lod;
+        beyond[bucket_count], missing[bucket_count], rescued[bucket_count], last_lod;
 };
 ObjectStats object_stats[2][2];
 
@@ -631,17 +635,50 @@ void log_objects() {
     for (int view = 0; view < 2; ++view) {
         for (int prop = 0; prop < 2; ++prop) {
             const auto& s = object_stats[view][prop];
-            char line[400];
+            char line[480];
             int length = std::snprintf(line, sizeof(line),
-                "Track objects %s (<25/<50/<100/<200/more m, arrived/no spot flag/LOD tested/beyond last LOD), "
-                "last LOD up to %u m:",
+                "Track objects %s (<25/<50/<100/<200/more m, arrived/no spot flag/LOD tested/beyond last LOD/"
+                "no mesh at LOD/rescued), last LOD up to %u m:",
                 names[view][prop], s.last_lod.load());
             for (int b = 0; b < bucket_count && length > 0 && length < static_cast<int>(sizeof(line)); ++b) {
-                length += std::snprintf(line + length, sizeof(line) - length, " %u/%u/%u/%u", s.arrived[b].load(),
-                    s.unflagged[b].load(), s.tested[b].load(), s.beyond[b].load());
+                length += std::snprintf(line + length, sizeof(line) - length, " %u/%u/%u/%u/%u/%u",
+                    s.arrived[b].load(), s.unflagged[b].load(), s.tested[b].load(), s.beyond[b].load(),
+                    s.missing[b].load(), s.rescued[b].load());
             }
             api->log(mod, line);
         }
+    }
+}
+
+// Shadow passes pick a track object's LOD by distance (0..3, 4 = beyond the last) and cull it when
+// it has no mesh for that LOD (flag bits 50..53). The camera instead draws any mesh up to the last
+// LOD distance, and lamp posts and signs carry only their near meshes, so past their first LOD
+// distance they vanished from the headlight maps. For headlight passes such an object is drawn
+// with the nearest LOD it does have, within PropShadowDistance.
+void keep_object_lod(FH2Context* context, void*) {
+    if (!(context->rax & 0xFF) || !spot_pass(context->rsi)) return;
+    __try {
+        const auto lod = load<std::int32_t>(context->rsp + 0x68);
+        if (lod < 0 || lod > 3) return;
+        const auto meshes = static_cast<std::uint32_t>(load<std::uint64_t>(context->r13) >> 50) & 0xF;
+        if (!meshes) return;
+        const float distance = object_distance(context);
+        const int b = bucket(distance);
+        auto* stats = diagnostics.load() ? object_entry(context) : nullptr;
+        if (stats) ++stats->missing[b];
+        if (distance > prop_distance + load<float>(context->r15 + 0xC8)) return;
+        int chosen = -1;
+        for (int i = lod; i >= 0 && chosen < 0; --i) {
+            if (meshes & (1u << i)) chosen = i;
+        }
+        for (int i = lod + 1; i <= 3 && chosen < 0; ++i) {
+            if (meshes & (1u << i)) chosen = i;
+        }
+        if (chosen < 0) return;
+        *reinterpret_cast<std::int32_t*>(context->rsp + 0x68) = chosen;
+        context->rax &= ~std::uint64_t{0xFF};
+        if (stats) ++stats->rescued[b];
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
     }
 }
 
@@ -853,6 +890,7 @@ void apply_world(bool on) {
     toggle(group_hook.load(), on);
     toggle(scale_hook.load(), on);
     toggle(range_hook.load(), on);
+    toggle(lod_hook.load(), on);
     toggle(prop_hook.load(), on && prop_occlusion.load());
     for (const auto& hook : diagnostic_hooks) toggle(hook.load(), on);
 }
@@ -944,6 +982,9 @@ DWORD WINAPI install(LPVOID) {
     if (!scale_hook.load() || !range_hook.load()) {
         api->log(mod, "Grouped props keep their short headlight shadow range.");
     }
+    lod_hook = hook_spot_filter(base, lod_result_site, lod_result_code, sizeof(lod_result_code),
+        "Spot shadows keep objects that lack a mesh for their LOD", keep_object_lod);
+    if (!lod_hook.load()) api->log(mod, "Lamp posts and signs keep their short headlight shadow range.");
     if (const auto bias = hook_spot_filter(base, bias_site, bias_code, sizeof(bias_code),
             "Spot shadow maps get a depth bias", bias_shadow_depth)) {
         api->enable_hooks(mod, bias);
@@ -985,7 +1026,9 @@ void set_mode(int mode) {
         for (int b = 0; b < bucket_count; ++b) reached[b] = passed[b] = 0;
         for (auto& view : object_stats) {
             for (auto& s : view) {
-                for (int b = 0; b < bucket_count; ++b) s.arrived[b] = s.unflagged[b] = s.tested[b] = s.beyond[b] = 0;
+                for (int b = 0; b < bucket_count; ++b) {
+                    s.arrived[b] = s.unflagged[b] = s.tested[b] = s.beyond[b] = s.missing[b] = s.rescued[b] = 0;
+                }
                 s.last_lod = 0;
             }
         }
