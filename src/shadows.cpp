@@ -125,10 +125,10 @@ constexpr Address object_flags_site = 0x135439D;
 constexpr unsigned char object_flags_code[]{0x8D, 0x46, 0xF3, 0x83, 0xF8, 0x03};
 constexpr Address object_lod_site = 0x135455F;
 constexpr unsigned char object_lod_code[]{0xC4, 0xC1, 0x42, 0x59, 0xE2};
-// The size and frustum test after the LOD pick (game+0x133ADC0), first instruction after its prolog:
-// mov r10, [rsp+0xD0].
-constexpr Address size_cull_site = 0x133ADD2;
-constexpr unsigned char size_cull_code[]{0x4C, 0x8B, 0x94, 0x24, 0xD0, 0x00, 0x00, 0x00};
+// The size and frustum test after the LOD pick (game+0x133ADC0), first instruction after its prolog
+// (which ends with the xmm6 save): mov edx, [rsp+0xB0] (the pass), with rbx = object and r9 = entry.
+constexpr Address size_cull_site = 0x133ADF0;
+constexpr unsigned char size_cull_code[]{0x8B, 0x94, 0x24, 0xB0, 0x00, 0x00, 0x00};
 constexpr float default_small_object_range = 10.0f;
 constexpr Address subcat_table = 0x2F59E90;
 
@@ -684,7 +684,7 @@ void relax_size_cull(FH2Context* context, void*) {
         const auto pass = load<std::uint32_t>(context->rsp + 0xB0);
         if (!spot_pass(pass)) return;
         const auto* entry = reinterpret_cast<const float*>(context->r9);
-        const auto object = context->rdx;
+        const auto object = context->rbx;
         const float k1 = entry[4];
         const float limit = entry[5];
         const float k2 = entry[6];

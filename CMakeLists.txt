@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.21)
-project(FH2RealisticVehicleLights VERSION 0.6.7 LANGUAGES CXX RC)
+project(FH2RealisticVehicleLights VERSION 0.6.8 LANGUAGES CXX RC)
 
 if(NOT WIN32 OR NOT CMAKE_SIZEOF_VOID_P EQUAL 8 OR NOT CMAKE_CXX_COMPILER_ID STREQUAL "Clang")
     message(FATAL_ERROR "The shadow prototype requires Windows x64 Clang (SEH support).")
