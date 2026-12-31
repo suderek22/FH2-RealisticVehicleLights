@@ -665,7 +665,8 @@ void log_objects() {
 // game+0x133ADC0 (called after the LOD pick with rdx = object, r9 = the pass's cull entry and the
 // pass as its fifth argument) culls small objects by size: squared distance from the entry's
 // position times entry+0x10 against the object's radius (+0xC8) times entry+0x18, unless entry+0x14
-// is negative. The headlight entries cut lamp posts and signs a few metres from the lamp, while
+// is negative (general branch at game+0x133AEEE; the box test on +0xD8..+0xEC and +0xA8 is only
+// for pass 20, so the diagnostic below mirrors the headlight passes exactly). The headlight entries cut lamp posts and signs a few metres from the lamp, while
 // buildings and trees are big enough to pass. For headlight passes in the world modes the object
 // is tested against a copy of the entry whose distance term is divided by SmallObjectShadowRange
 // squared, so the cut-off moves that many times further out.
